@@ -1,3 +1,4 @@
+import Anthropic from "@anthropic-ai/sdk";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
@@ -302,9 +303,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
       this.#verdicts.set(comparison, verdicts);
       this.#run = undefined;
     } catch (error) {
+      if (run.abort.signal.aborted && error instanceof Error && error.name === "AbortError") return;
+      if (!(error instanceof Anthropic.AnthropicError || error instanceof SyntaxError)) throw error;
       if (this.#run !== run) return;
-      this.#log.error(error as Error);
-      run.error = (error as Error).message;
+      this.#log.error(error);
+      run.error = error.message;
     }
     this.#render();
   }

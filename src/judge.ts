@@ -74,8 +74,17 @@ export async function judge(
   if (response.stop_reason !== "end_turn" || !response.parsed_output) {
     throw new Anthropic.AnthropicError(`No usable verdict, stop reason: ${response.stop_reason}`);
   }
-  const verdicts = new Map(response.parsed_output.verdicts.map(({ id, ...verdict }) => [id, verdict]));
-  const missing = ids.filter((id) => !verdicts.has(id));
-  if (missing.length > 0) throw new Anthropic.AnthropicError(`No verdict returned for hunks: ${missing.join(", ")}`);
+  const missing = new Set(ids);
+  const verdicts = new Map<number, Verdict>();
+  for (const { id, equivalent, difference } of response.parsed_output.verdicts) {
+    if (!missing.delete(id)) {
+      throw new Anthropic.AnthropicError(`Unexpected or duplicate verdict for hunk ${id}`);
+    }
+    if (equivalent ? difference !== "" : !difference.trim()) {
+      throw new Anthropic.AnthropicError(`Inconsistent verdict for hunk ${id}`);
+    }
+    verdicts.set(id, { equivalent, difference: difference.trim() });
+  }
+  if (missing.size) throw new Anthropic.AnthropicError(`No verdict returned for hunks: ${[...missing].join(", ")}`);
   return verdicts;
 }
