@@ -133,15 +133,7 @@ export function compareWith(base: string[], ai: string[]): (mine: string[]) => B
         if (++aiCount <= mineCount || copies || original !== -1) reached = i + 1;
       }
       if (!mineCount && !aiCount) return emit("same", mineEnd, aiEnd);
-      // Both sides may have removed the old code while only AI supplied a
-      // replacement. The surviving neighbours still delimit my deletion.
-      if (!written && !mineCount) {
-        const before = m === 0 ? -1 : mineBase[m - 1]!;
-        const after = mineEnd === mine.length ? base.length : mineBase[mineEnd]!;
-        if ((m === 0 || before >= 0) && after > before + 1) {
-          written = base.slice(before + 1, after).some(Boolean);
-        }
-      }
+      // This includes old code both sides removed while I have not typed the replacement yet.
       if (!written) return emit("todo", mineEnd, aiEnd);
 
       // At the open end of a rewrite there is no following anchor. Compare

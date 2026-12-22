@@ -68,8 +68,12 @@ test("deleting a different base line is my edit, even if all surviving lines cam
   assert.deepEqual(kinds("check()\nlog()", "log()", "check()"), ["different"]);
   assert.deepEqual(kinds("a\nb\nc\nd", "a\nc\nd", "a\nb\nd"), ["different"]);
   assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nc"), []);
-  assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nx\nc"), ["different"]);
-  assert.deepEqual(kinds("a\nb", "a", "a\nx"), ["different"]);
+});
+
+test("old code I removed like the AI did, without typing the replacement yet, is todo", () => {
+  assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nx\nc"), ["todo"]);
+  assert.deepEqual(kinds("a\nb", "a", "a\nx"), ["todo"]);
+  assert.deepEqual(kinds("b\nc", "c", "x\nc"), ["todo"]);
   assert.deepEqual(kinds("a\n\nc", "a\nc", "a\nx\nc"), ["todo"]);
 });
 
