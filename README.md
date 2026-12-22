@@ -4,6 +4,16 @@
 
 典型用法是让 AI 在一个 worktree 里写, 你在自己的分支上照着手写一遍. 插件不关心那边的代码是谁写的, 下文统称 "另一侧".
 
+## 安装
+
+```sh
+pnpm install
+pnpm run package
+code --install-extension coding-copilot-0.1.0.vsix
+```
+
+装好后在 VS Code 设置里填 `codingCopilot.model.apiKey`. 更新代码后重新执行后两行, 再执行命令 `Developer: Reload Window`.
+
 ## 使用
 
 1. 准备另一个 worktree: `git worktree add ../my-repo-other -b other-branch`

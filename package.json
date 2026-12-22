@@ -5,6 +5,10 @@
   "version": "0.1.0",
   "publisher": "local",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DawsonJia/coding-copilot.git"
+  },
   "engines": {
     "vscode": "^1.150.0"
   },
@@ -12,6 +16,9 @@
     "Other"
   ],
   "main": "./dist/extension.js",
+  "files": [
+    "dist/extension.js"
+  ],
   "activationEvents": [],
   "contributes": {
     "commands": [
@@ -96,6 +103,7 @@
   },
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --sourcemap --outfile=dist/extension.js",
+    "package": "pnpm build && pnpm dlx @vscode/vsce@4 package --no-dependencies --skip-license",
     "typecheck": "tsc",
     "test": "node --test 'test/*.test.ts'"
   },
