@@ -5,6 +5,10 @@
       "name": "Run Extension",
       "type": "extensionHost",
       "request": "launch",
+      // With the debugger attached every fetch in the extension hangs: VS Code reads the system
+      // certificates in a worker thread, and worker threads never start under --inspect-brk.
+      // To use breakpoints, remove this line and set "http.systemCertificatesNode": false.
+      "noDebug": true,
       "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
       "outFiles": ["${workspaceFolder}/dist/**/*.js"],
       "preLaunchTask": "build"

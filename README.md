@@ -45,4 +45,4 @@ AI 还没 commit 的改动也会实时显示. 插件不会执行合并, 删除�
 
 ## 开发
 
-`pnpm install`, 然后按 F5. 用 `pnpm typecheck && pnpm test && pnpm build` 检查类型, 测试和打包. 测试使用临时 Git 仓库和模拟模型响应, 不需要 API key.
+`pnpm install`, 然后按 F5. F5 默认不挂调试器, 因为挂上后扩展里的网络请求会一直卡住, 需要断点时见 `.vscode/launch.json` 里的说明. 用 `pnpm typecheck && pnpm test && pnpm build` 检查类型, 测试和打包. 测试使用临时 Git 仓库和模拟模型响应, 不需要 API key.
