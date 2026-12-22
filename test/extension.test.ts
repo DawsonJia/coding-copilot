@@ -299,6 +299,91 @@ test("a committed preview updates in place and closes when the file leaves the d
   assert.deepEqual(window.visibleTextEditors, [a, other]);
 });
 
+test("applying every place makes my file identical to theirs, and hands the focus back", async (t) => {
+  const { mine, theirs } = await repo(t);
+  const a = editor(join(mine, "file"), "base\n");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  await writeFile(join(theirs, "file"), "new\n");
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  const right = window.visibleTextEditors[1]!;
+  const lenses = () => handlers.lenses.provideCodeLenses(right.document);
+  const click = async ({ command }: ReturnType<typeof lenses>[number]) => {
+    window.activeTextEditor = right;
+    await handlers.commands.get(command.command)!(...command.arguments);
+  };
+  const start = async (from: string, to: string) => {
+    a.document.text = from;
+    handlers.change({ document: a.document, contentChanges: [{}] });
+    await writeFile(join(theirs, "file"), to);
+    right.document.text = to;
+    await handlers.commands.get("codingCopilot.refresh")!();
+  };
+
+  // My file, theirs, and for each button its title, its line and my file after clicking it alone.
+  const cases: [string, string, [string, number, string][]][] = [
+    ["base\n", "// why  \nbase\nnew\n", [["应用", 0, "// why  \nbase\n"], ["应用", 2, "base\nnew\n"]]],
+    ["base", "base\nnew", [["应用", 1, "base\nnew"]]],
+    ["base\nmine", "base", [["应用 (删除你这侧 1 行)", 0, "base"]]],
+    ["base\nmine\nend", "base\nend", [["应用 (删除你这侧 1 行)", 1, "base\nend"]]],
+    ["", "a\n\nb  \n", [["应用", 0, "a\n\nb  \n"]]],
+    ["x\n\n\ny\nend", "z\nend", [["应用 (替换你这侧 4 行)", 0, "z\nend"]]],
+    ["x\n\n\ny\n", "z\n", [["应用 (替换你这侧 4 行)", 0, "z\n"]]],
+    ["x\n ", "z\n", [["应用 (替换你这侧 2 行)", 0, "z\n"]]],
+    ["f(x)", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)"], ["应用", 1, "f(x)\nbody\n}\n"]]],
+    ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)\n"], ["应用", 1, "f(x)\nbody\n}\n"]]],
+    ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换你这侧 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
+    ["b\na\n", "a\nb\n", [["应用", 0, "a\nb\na\n"], ["应用 (删除你这侧 1 行)", 2, "b\n"]]],
+  ];
+  for (const [from, to, buttons] of cases) {
+    for (const [i, [, , result]] of buttons.entries()) {
+      await start(from, to);
+      assert.deepEqual(lenses().map(({ command, range }) => [command.title, range.start.line]), buttons.map(([title, line]) => [title, line]));
+      await click(lenses()[i]!);
+      assert.equal(a.document.text, result);
+      assert.equal(window.activeTextEditor, a);
+    }
+    while (lenses().length) await click(lenses()[0]!);
+    assert.equal(a.document.text, to);
+  }
+
+  await start("base\nend\n", "base\nx\ny\nend\n");
+  await click(lenses()[0]!);
+  assert.deepEqual(a.selection.active, { line: 2, character: 1 });
+
+  await start("base\nend\n", "base\nx\nend\n");
+  const [outdated] = lenses();
+  a.document.text = "typed\nbase\nend\n";
+  handlers.change({ document: a.document, contentChanges: [{}] });
+  await click(outdated!);
+  assert.equal(a.document.text, "typed\nbase\nend\n");
+
+  await start("base\n", "base\nx = 2\n");
+  const [unsynced] = lenses();
+  for (const unsaved of ["base\nx = 3\n", "base\nx = 2  \n"]) {
+    right.document.text = unsaved;
+    await click(unsynced!);
+    assert.equal(a.document.text, "base\n");
+    assert.deepEqual(lenses(), [], "no button while their pane shows something that was not compared");
+  }
+  right.document.text = "base\nx = 2\n";
+  assert.equal(lenses().length, 1);
+  assert.deepEqual(handlers.lenses.provideCodeLenses(a.document), []);
+
+  await start("x\n", "z\n");
+  const { blocks } = handlers.tree.getChildren().find((f) => f.path === "file")!;
+  a.document.text = "x\n ";
+  handlers.change({ document: a.document, contentChanges: [{}] });
+  t.mock.timers.tick(150);
+  assert.equal(lenses()[0]?.command.title, "应用 (替换你这侧 2 行)");
+  assert.equal(handlers.tree.getChildren().find((f) => f.path === "file")!.blocks, blocks, "whitespace does not change the diff");
+});
+
 test("reftable notifications follow checkout and deletion without manual refresh", { timeout: 5000 }, async (t) => {
   const { mine, theirs } = await repo(t, "reftable");
   await writeFile(join(theirs, "file"), "committed");

@@ -8,10 +8,12 @@ export interface FileState {
   path: string;
   baseText: string;
   compare: (mine: string[]) => Block[];
+  /** Lines are for comparing and have no trailing whitespace. The text is what is really there. */
   theirs: string[];
   theirsText: string;
   theirsExists: boolean;
   mine: string[];
+  mineText: string;
   mineExists: boolean;
   blocks: Block[];
 }
@@ -109,7 +111,8 @@ export class Session {
         ? previous.compare
         : compareWith(splitLines(baseText), theirsLines);
       // Read unsaved edits after all disk I/O so typing during a refresh wins.
-      const mineLines = splitLines(openText(join(this.root, path)) ?? (mine.kind === "text" ? mine.text : ""));
+      const mineText = openText(join(this.root, path)) ?? (mine.kind === "text" ? mine.text : "");
+      const mineLines = splitLines(mineText);
       const unchanged = previous?.compare === compare && sameLines(previous.mine, mineLines);
       files.set(path, {
         path,
@@ -119,6 +122,7 @@ export class Session {
         theirsText,
         theirsExists: theirs.kind === "text",
         mine: mineLines,
+        mineText,
         mineExists: mine.kind === "text",
         blocks: unchanged ? previous.blocks : compare(mineLines),
       });
@@ -130,6 +134,7 @@ export class Session {
   }
 
   updateMine(file: FileState, text: string): void {
+    file.mineText = text;
     const mine = splitLines(text);
     if (sameLines(file.mine, mine)) return;
     file.mine = mine;
