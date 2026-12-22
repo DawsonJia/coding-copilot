@@ -12,6 +12,10 @@ const JUDGE_DELAY_MS = 1500;
 const COMPARISON_TIMEOUT_MS = 60_000;
 // Read-only documents for a branch that has no files on disk, at /<branch>/<path>.
 const COMMITTED_SCHEME = "coding-copilot";
+// Git stores refs in loose files, packed-refs or reftable. A linked worktree has its own HEAD.
+// Directory removal can arrive as a single event for the parent.
+const GIT_METADATA = "{HEAD,refs/heads/**,packed-refs,reftable/tables.list," +
+  "worktrees,worktrees/*,worktrees/*/HEAD,worktrees/*/gitdir,worktrees/*/reftable/tables.list}";
 
 // TODO(security): the API key is stored as plain text in the user's settings.json, move it to SecretStorage.
 function modelConfig(): ModelConfig {
@@ -110,9 +114,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     this.#log.info(`following ${branch}`);
     const shared = await gitDir(root);
     if (this.#session !== session) return;
-    // New commits on any branch, and any worktree that starts or stops using one.
     this.#watchers = [
-      this.#watch(shared, () => this.#scheduleRefresh(), "{HEAD,worktrees/*/HEAD,refs/heads/**}"),
+      this.#watch(shared, () => this.#scheduleRefresh(), GIT_METADATA),
       this.#watch(root, (uri) => {
         if (session.fileAt(uri)) this.#scheduleRefresh();
       }),

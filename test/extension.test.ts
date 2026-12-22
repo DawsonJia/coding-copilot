@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ExtensionContext } from "vscode";
 import { commit, git, repo } from "./repo.ts";
-import { editor, handlers, Uri, window, workspace } from "./vscode.ts";
+import { changedOnDisk, editor, handlers, Uri, window, workspace } from "./vscode.ts";
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -250,4 +250,41 @@ test("a committed preview updates in place and closes when the file leaves the d
   await handlers.commands.get("codingCopilot.refresh")!();
   assert.deepEqual(handlers.tree.getChildren(), []);
   assert.deepEqual(window.visibleTextEditors, [a, other]);
+});
+
+test("reftable notifications follow checkout and deletion without manual refresh", { timeout: 5000 }, async (t) => {
+  const { mine, theirs } = await repo(t, "reftable");
+  await writeFile(join(theirs, "file"), "committed");
+  commit(theirs);
+  const a = editor(join(mine, "file"), "base\n");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+
+  const shown = Promise.withResolvers<void>();
+  const show = window.showTextDocument;
+  t.mock.method(window, "showTextDocument", async (...args: Parameters<typeof show>) => {
+    const result = await show(...args);
+    shown.resolve();
+    return result;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  git(theirs, "switch", "-q", "--detach");
+  changedOnDisk(join(mine, ".git/worktrees/theirs/reftable/tables.list"));
+  t.mock.timers.tick(500);
+  await shown.promise;
+  assert.equal(window.visibleTextEditors[1]?.document.text, "committed");
+
+  const stopped = Promise.withResolvers<void>();
+  t.mock.method(window, "showInformationMessage", () => stopped.resolve());
+  git(mine, "branch", "-D", "theirs");
+  changedOnDisk(join(mine, ".git/reftable/tables.list"));
+  t.mock.timers.tick(500);
+  await stopped.promise;
+  assert.deepEqual(handlers.tree.getChildren(), []);
+  assert.deepEqual(window.visibleTextEditors, [a]);
 });

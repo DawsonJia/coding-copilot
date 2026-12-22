@@ -66,4 +66,6 @@ code --install-extension coding-copilot-0.1.0.vsix
 
 ## 开发
 
-`pnpm install`, 然后按 F5. F5 默认不挂调试器, 因为挂上后扩展里的网络请求会一直卡住, 需要断点时见 `.vscode/launch.json` 里的说明. 用 `pnpm typecheck && pnpm test && pnpm build` 检查类型, 测试和打包. 测试使用临时 Git 仓库和模拟模型响应, 不需要 API key.
+`pnpm install`, 然后按 F5. F5 默认不挂调试器, 因为挂上后扩展里的网络请求会一直卡住, 需要断点时见 `.vscode/launch.json` 里的说明.
+
+用 `pnpm typecheck && pnpm test && pnpm build` 检查类型, 测试和打包. 测试会创建 `files` 和 `reftable` 两种引用存储格式的临时仓库, 需要 Git 支持 `git init --ref-format=reftable`. 模型响应由测试模拟, 不需要 API key.

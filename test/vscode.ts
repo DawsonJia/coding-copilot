@@ -1,4 +1,5 @@
 // Only the editor surface exercised by extension.test.ts.
+import { matchesGlob, relative } from "node:path";
 import type { FileState } from "../src/session.ts";
 
 const noop = () => {};
@@ -26,7 +27,17 @@ export class TabInputText {
   uri: Uri;
   constructor(uri: Uri) { this.uri = uri; }
 }
-export class RelativePattern {}
+export class RelativePattern {
+  baseUri: Uri;
+  pattern: string;
+  constructor(baseUri: Uri, pattern: string) { this.baseUri = baseUri; this.pattern = pattern; }
+}
+const watchers = new Map<RelativePattern, EventEmitter<Uri>>();
+export function changedOnDisk(path: string): void {
+  for (const [{ baseUri, pattern }, event] of watchers) {
+    if (matchesGlob(relative(baseUri.fsPath, path), pattern)) event.fire(Uri.file(path));
+  }
+}
 export class ThemeColor {}
 export const StatusBarAlignment = {};
 export const ViewColumn = { Beside: -2 };
@@ -118,7 +129,11 @@ export const workspace = {
       }
     });
   },
-  createFileSystemWatcher: () => ({ ...disposable, onDidCreate: noop, onDidChange: noop, onDidDelete: noop }),
+  createFileSystemWatcher(pattern: RelativePattern) {
+    const event = new EventEmitter<Uri>();
+    watchers.set(pattern, event);
+    return { onDidCreate: noop, onDidChange: event.event, onDidDelete: noop, dispose: () => watchers.delete(pattern) };
+  },
   onDidChangeTextDocument(cb: typeof handlers.change) { handlers.change = cb; },
   onDidCloseTextDocument: noop,
   onDidChangeConfiguration: noop,
