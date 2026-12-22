@@ -27,7 +27,7 @@ code --install-extension coding-copilot-0.1.0.vsix
 | 在另一个 worktree 中检出 | 那个目录, 还没 commit 的改动也会实时显示 | AI 还在写, 你同时跟着写. 用 `git worktree add ../my-repo-other -b other-branch` 准备 |
 | 没有检出 | 分支的最新 commit, 右侧只读 | AI 直接在你的目录里新建分支写完了. 先让它把改动全部 commit, 再切回你的分支 |
 
-检出状态变化时 (例如删除 worktree, 或 worktree 切换到别的分支), 插件会自动换到对应的位置继续跟随同一个分支. 只有分支被删除或改名时才停止跟随.
+检出状态变化时 (例如删除 worktree, 或 worktree 切换到别的分支), 插件会继续跟随同一个分支. 如果当前文件仍有改动, 插件会在原来的栏位切换到新版本, 不移动光标焦点. 右侧已经关掉或换成别的文件时不会重新打开, 再次点开文件即可. 文件不再有差异或停止跟随时, 插件会关闭对应的只读预览. 分支被删除或改名时会自动停止跟随.
 
 这里只列出另一侧相对共同基准改过的文件. 只有你改过的文件不会列出. 插件不会执行合并, 删除分支等 git 写操作.
 
@@ -66,4 +66,6 @@ code --install-extension coding-copilot-0.1.0.vsix
 
 ## 开发
 
-`pnpm install`, 然后按 F5. F5 默认不挂调试器, 因为挂上后扩展里的网络请求会一直卡住, 需要断点时见 `.vscode/launch.json` 里的说明. 用 `pnpm typecheck && pnpm test && pnpm build` 检查类型, 测试和打包. 测试使用临时 Git 仓库和模拟模型响应, 不需要 API key.
+`pnpm install`, 然后按 F5. F5 默认不挂调试器, 因为挂上后扩展里的网络请求会一直卡住, 需要断点时见 `.vscode/launch.json` 里的说明.
+
+用 `pnpm typecheck && pnpm test && pnpm build` 检查类型, 测试和打包. 测试会创建 `files` 和 `reftable` 两种引用存储格式的临时仓库, 需要 Git 支持 `git init --ref-format=reftable`. 模型响应由测试模拟, 不需要 API key.

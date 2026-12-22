@@ -26,20 +26,18 @@ export function todoCount(file: FileState): number {
   return Math.max(todo, Number(file.mineExists !== file.theirsExists));
 }
 
-/** Another branch ("theirs") compared against my workspace ("mine"), read from one fixed place. */
+/** Follow a branch across checkouts, comparing it against my workspace. */
 export class Session {
   files = new Map<string, FileState>();
   readonly root: string;
   readonly branch: string;
-  readonly worktree: string | undefined;
+  worktree: string | undefined;
   #refreshId = 0;
-  // Commits are immutable, so each file is read from git only once.
-  readonly #committed = new Map<string, FileContent>();
+  #committed = new Map<string, FileContent>();
 
-  constructor(root: string, { name, worktree }: Branch) {
+  constructor(root: string, branch: string) {
     this.root = root;
-    this.branch = name;
-    this.worktree = worktree;
+    this.branch = branch;
   }
 
   /** An untitled document can already have the path it will be saved to. */
@@ -52,49 +50,56 @@ export class Session {
     return (await listBranches(this.root)).find(({ name }) => name === this.branch);
   }
 
-  async #readCommitted(commit: string, path: string): Promise<FileContent> {
-    const key = `${commit}:${path}`;
-    const content = this.#committed.get(key) ?? (await readAtCommit(this.root, commit, path));
-    this.#committed.set(key, content);
-    return content;
+  async #load(branch: Branch, id: number) {
+    const baseCommit = await mergeBase(this.root, branch.commit);
+    const paths = await changesSince(this.root, baseCommit, branch);
+    // Share immutable contents right away, so that a refresh superseding this one resumes from here.
+    // Publishing this snapshot then drops everything outside it.
+    const committed = new Map<string, FileContent>();
+    const read = async (commit: string, path: string) => {
+      const key = `${commit}:${path}`;
+      const content = this.#committed.get(key) ?? await readAtCommit(this.root, commit, path);
+      this.#committed.set(key, content);
+      committed.set(key, content);
+      return content;
+    };
+    const load = async (path: string) => {
+      const [theirs, mine, base] = await Promise.all([
+        branch.worktree === undefined ? read(branch.commit, path) : readContent(join(branch.worktree, path)),
+        readContent(join(this.root, path)),
+        read(baseCommit, path),
+      ]);
+      return { path, theirs, mine, base };
+    };
+    const loaded = [];
+    for (let i = 0; i < paths.length; i += READ_CONCURRENCY) {
+      if (id !== this.#refreshId) return;
+      loaded.push(...(await Promise.all(paths.slice(i, i + READ_CONCURRENCY).map(load))));
+    }
+    return { loaded, committed };
   }
 
-  async #load(baseCommit: string, { commit, worktree }: Branch, path: string) {
-    const [theirs, mine, base] = await Promise.all([
-      worktree === undefined ? this.#readCommitted(commit, path) : readContent(join(worktree, path)),
-      readContent(join(this.root, path)),
-      this.#readCommitted(baseCommit, path),
-    ]);
-    return { path, theirs, mine, base };
-  }
-
-  /**
-   * Publish only a complete snapshot of the branch. Once the branch is checked out somewhere else,
-   * or nowhere anymore, it takes a new session to follow it there.
-   */
+  /** Watch the source before reading it, then publish its location and files together. */
   async refresh(
     openText: (path: string) => string | undefined,
-  ): Promise<"updated" | "superseded" | "deleted" | { movedTo: Branch }> {
+    watchWorktree?: (path: string | undefined) => void,
+  ): Promise<"updated" | "superseded" | "deleted"> {
     const id = ++this.#refreshId;
     const branch = await this.#locate();
     if (id !== this.#refreshId) return "superseded";
     if (!branch) return "deleted";
-    if (branch.worktree !== this.worktree) return { movedTo: branch };
-    const baseCommit = await mergeBase(this.root, branch.commit);
-    const paths = await changesSince(this.root, baseCommit, branch);
-    const loaded = [];
-    for (let i = 0; i < paths.length; i += READ_CONCURRENCY) {
-      if (id !== this.#refreshId) return "superseded";
-      const batch = paths.slice(i, i + READ_CONCURRENCY);
-      loaded.push(...(await Promise.all(batch.map((path) => this.#load(baseCommit, branch, path)))));
-    }
+    watchWorktree?.(branch.worktree);
+    const snapshot = await this.#load(branch, id);
+    if (!snapshot || id !== this.#refreshId) return "superseded";
     const after = await this.#locate();
     if (id !== this.#refreshId) return "superseded";
-    // The worktree switched branches while it was being read, so this may be a mix of both.
-    if (after?.worktree !== this.worktree) return this.refresh(openText);
+    if (!after) return "deleted";
+    if (after.worktree !== branch.worktree || after.commit !== branch.commit || after.current !== branch.current) {
+      return this.refresh(openText, watchWorktree);
+    }
 
     const files = new Map<string, FileState>();
-    for (const { path, theirs, mine, base } of loaded) {
+    for (const { path, theirs, mine, base } of snapshot.loaded) {
       if (theirs.kind === "unsupported" || mine.kind === "unsupported" || base.kind === "unsupported") continue;
       const baseText = base.kind === "text" ? base.text : "";
       const theirsText = theirs.kind === "text" ? theirs.text : "";
@@ -118,6 +123,8 @@ export class Session {
         blocks: unchanged ? previous.blocks : compare(mineLines),
       });
     }
+    this.#committed = snapshot.committed;
+    this.worktree = branch.worktree;
     this.files = files;
     return "updated";
   }

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ExtensionContext } from "vscode";
 import { commit, git, repo } from "./repo.ts";
-import { editor, handlers, Uri, window, workspace } from "./vscode.ts";
+import { changedOnDisk, editor, handlers, Uri, window, workspace } from "./vscode.ts";
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -193,15 +193,145 @@ test("their pane follows a branch from its worktree to its commits until it is d
 
   await handlers.commands.get("codingCopilot.pickBranch")!();
   assert.deepEqual(panes(), [`file:${join(theirs, "file")}`]);
+  assert.equal(shown.mock.calls[0]!.arguments[1].preserveFocus, true);
+  window.activeTextEditor = window.visibleTextEditors[1]!;
   git(mine, "worktree", "remove", "--force", theirs);
   await handlers.commands.get("codingCopilot.refresh")!();
   assert.deepEqual(panes().slice(1), ["coding-copilot:/theirs/file"]);
+  assert.equal(shown.mock.calls[1]!.arguments[1].preserveFocus, true);
+  assert.equal(window.activeTextEditor.viewColumn, 2);
+  assert.equal(window.activeTextEditor.document.text, "committed  \n");
+  assert.equal(window.visibleTextEditors.length, 2);
   const content = (path: string) => handlers.committed.provideTextDocumentContent(Uri.from({ scheme: "coding-copilot", path }));
   assert.equal(content("/theirs/file"), "committed  \n");
   assert.equal(content("/other/file"), undefined);
+
+  git(mine, "worktree", "add", "-q", theirs, "theirs");
+  await writeFile(join(theirs, "file"), "live again\n");
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(window.activeTextEditor.document.uri.fsPath, join(theirs, "file"));
+  assert.equal(handlers.tree.getChildren()[0]?.theirsText, "live again\n");
+  assert.equal(window.visibleTextEditors.length, 2);
+  git(theirs, "switch", "-q", "--discard-changes", "--detach", "main");
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(window.activeTextEditor.document.uri.scheme, "coding-copilot");
+  assert.equal(window.activeTextEditor.document.text, "committed  \n");
 
   git(mine, "branch", "-D", "theirs");
   await handlers.commands.get("codingCopilot.refresh")!();
   assert.equal(messages.mock.callCount(), 1);
   assert.deepEqual(handlers.tree.getChildren(), []);
+  assert.deepEqual(window.visibleTextEditors, [a]);
+});
+
+test("a moved branch only replaces its own visible pane, and never takes the focus", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "committed");
+  commit(theirs);
+  const a = editor(join(mine, "file"), "base\n", 2);
+  const unrelated = editor(join(mine, "unrelated"), "draft", 1);
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document, unrelated.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [unrelated, a];
+  const shown = t.mock.method(window, "showTextDocument");
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  const move = async (checkout: string) => {
+    git(theirs, "switch", "-q", ...checkout.split(" "));
+    await handlers.commands.get("codingCopilot.refresh")!();
+  };
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  assert.equal(window.visibleTextEditors[2]?.viewColumn, 3);
+
+  // Dragged to the other side of my file.
+  const dragged = editor(window.visibleTextEditors[2]!.document.uri, "", 1);
+  window.activeTextEditor = dragged;
+  window.visibleTextEditors = [dragged, a];
+  await move("--detach");
+  assert.equal(shown.mock.callCount(), 2);
+  assert.deepEqual(shown.mock.calls.map(({ arguments: [, options] }) => options.preserveFocus), [true, true]);
+  assert.deepEqual(window.visibleTextEditors.map((e) => [e.viewColumn, e.document.uri.scheme]), [[2, "file"], [1, "coding-copilot"]]);
+
+  // Another file took its place, then its column was closed altogether.
+  for (const [editors, checkout] of [[[a, editor(join(mine, "unrelated"), "draft", 3)], "theirs"], [[unrelated, a], "--detach"]] as const) {
+    window.visibleTextEditors = [...editors];
+    window.activeTextEditor = editors.find((e) => e !== a)!;
+    await move(checkout);
+    assert.equal(shown.mock.callCount(), 2);
+    assert.deepEqual(window.visibleTextEditors, editors);
+  }
+  window.visibleTextEditors = [a];
+  window.activeTextEditor = a;
+  await handlers.commands.get("codingCopilot.openFile")!("file");
+  assert.deepEqual(window.visibleTextEditors.map((e) => [e.viewColumn, e.document.uri.scheme]), [[2, "file"], [3, "coding-copilot"]]);
+  assert.equal(window.activeTextEditor, a);
+  assert.equal(handlers.tree.getChildren()[0]?.theirsText, "committed");
+});
+
+test("a committed preview updates in place and closes when the file leaves the diff", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "first");
+  commit(theirs);
+  git(theirs, "switch", "-q", "--detach");
+  const a = editor(join(mine, "file"), "base\n");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  const right = window.visibleTextEditors[1]!;
+  assert.equal(right.document.text, "first");
+  await writeFile(join(theirs, "file"), "second");
+  commit(theirs);
+  git(mine, "branch", "-f", "theirs", git(theirs, "rev-parse", "HEAD"));
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(right.document.text, "second");
+
+  const other = editor(join(mine, "other"), "unsaved", 3);
+  window.visibleTextEditors.push(other);
+  git(mine, "branch", "-f", "theirs", "main");
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(handlers.tree.getChildren(), []);
+  assert.deepEqual(window.visibleTextEditors, [a, other]);
+});
+
+test("reftable notifications follow checkout and deletion without manual refresh", { timeout: 5000 }, async (t) => {
+  const { mine, theirs } = await repo(t, "reftable");
+  await writeFile(join(theirs, "file"), "committed");
+  commit(theirs);
+  const a = editor(join(mine, "file"), "base\n");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+
+  const shown = Promise.withResolvers<void>();
+  const show = window.showTextDocument;
+  t.mock.method(window, "showTextDocument", async (...args: Parameters<typeof show>) => {
+    const result = await show(...args);
+    shown.resolve();
+    return result;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  git(theirs, "switch", "-q", "--detach");
+  changedOnDisk(join(mine, ".git/worktrees/theirs/reftable/tables.list"));
+  t.mock.timers.tick(500);
+  await shown.promise;
+  assert.equal(window.visibleTextEditors[1]?.document.text, "committed");
+
+  const stopped = Promise.withResolvers<void>();
+  t.mock.method(window, "showInformationMessage", () => stopped.resolve());
+  git(mine, "branch", "-D", "theirs");
+  changedOnDisk(join(mine, ".git/reftable/tables.list"));
+  t.mock.timers.tick(500);
+  await stopped.promise;
+  assert.deepEqual(handlers.tree.getChildren(), []);
+  assert.deepEqual(window.visibleTextEditors, [a]);
 });

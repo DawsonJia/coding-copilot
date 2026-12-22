@@ -1,9 +1,18 @@
 // Only the editor surface exercised by extension.test.ts.
+import { matchesGlob, relative } from "node:path";
 import type { FileState } from "../src/session.ts";
 
 const noop = () => {};
 const disposable = { dispose: noop };
-export class EventEmitter { fire = noop; dispose = noop; }
+export class EventEmitter<T> {
+  listeners = new Set<(value: T) => void>();
+  event = (listener: (value: T) => void) => {
+    this.listeners.add(listener);
+    return { dispose: () => this.listeners.delete(listener) };
+  };
+  fire(value: T) { for (const listener of this.listeners) listener(value); }
+  dispose() { this.listeners.clear(); }
+}
 export class Uri {
   scheme: string;
   path: string;
@@ -14,21 +23,35 @@ export class Uri {
   toString() { return `${this.scheme}:${this.path}`; }
 }
 export class Range {}
-export class RelativePattern {}
+export class TabInputText {
+  uri: Uri;
+  constructor(uri: Uri) { this.uri = uri; }
+}
+export class RelativePattern {
+  baseUri: Uri;
+  pattern: string;
+  constructor(baseUri: Uri, pattern: string) { this.baseUri = baseUri; this.pattern = pattern; }
+}
+const watchers = new Map<RelativePattern, EventEmitter<Uri>>();
+export function changedOnDisk(path: string): void {
+  for (const [{ baseUri, pattern }, event] of watchers) {
+    if (matchesGlob(relative(baseUri.fsPath, path), pattern)) event.fire(Uri.file(path));
+  }
+}
 export class ThemeColor {}
 export const StatusBarAlignment = {};
-export const ViewColumn = { Beside: -2 };
+export const ViewColumn = { Active: -1, Beside: -2, One: 1 };
 export const TextEditorRevealType = {};
 export const OverviewRulerLane = {};
 
-export function editor(path: string | Uri, text: string) {
+export function editor(path: string | Uri, text: string, viewColumn = 1) {
   const document = {
     uri: typeof path === "string" ? Uri.file(path) : path, text, getText() { return this.text; },
     lineCount: 1, lineAt: () => ({ range: { end: {} } }),
   };
   const decorations = new Map<object, string[]>();
   return {
-    document, selection: { active: { line: 0 } }, revealRange: noop,
+    document, viewColumn, selection: { active: { line: 0 } }, revealRange: noop,
     setDecorations(type: object, options: { renderOptions?: { after: { contentText: string } } }[]) {
       decorations.set(type, options.flatMap((o) => o.renderOptions?.after.contentText ?? []));
     },
@@ -37,15 +60,16 @@ export function editor(path: string | Uri, text: string) {
 }
 
 type Editor = ReturnType<typeof editor>;
+type Tab = { input: TabInputText };
 export const handlers = {
-  commands: new Map<string, () => Promise<void>>(),
+  commands: new Map<string, (...args: string[]) => Promise<void>>(),
   activate: async (_editor: Editor) => {},
   change: (_event: { document: Editor["document"]; contentChanges: object[] }) => {},
   tree: { getChildren: (): FileState[] => [] },
   committed: { provideTextDocumentContent: (_uri: Uri): string | undefined => undefined },
 };
 export const commands = {
-  registerCommand(id: string, action: () => Promise<void>) { handlers.commands.set(id, action); },
+  registerCommand(id: string, action: (...args: string[]) => Promise<void>) { handlers.commands.set(id, action); },
 };
 export const languages = {
   createDiagnosticCollection: () => ({ ...disposable, clear: noop, set: noop }),
@@ -59,12 +83,41 @@ export const window = {
   createStatusBarItem: () => ({ ...disposable, show: noop, hide: noop }),
   showQuickPick: (choices: object[]) => choices[0],
   showInformationMessage: noop,
-  showTextDocument: async (uri: Uri, _options: object) => {
-    const shown = { ...editor(uri, ""), viewColumn: 2 };
+  showTextDocument: async (target: Uri | { uri: Uri }, options: { viewColumn: number; preserveFocus?: boolean }) => {
+    const uri = "uri" in target ? target.uri : target;
+    const active = window.activeTextEditor?.viewColumn ?? 1;
+    const column = { [ViewColumn.Active]: active, [ViewColumn.Beside]: active + 1 }[options.viewColumn] ?? options.viewColumn;
+    const open = window.visibleTextEditors.find((e) => e.viewColumn === column && String(e.document.uri) === String(uri));
+    if (open) {
+      if (!options.preserveFocus) window.activeTextEditor = open;
+      return open;
+    }
+    const text = uri.scheme === "file" ? "" : handlers.committed.provideTextDocumentContent(uri);
+    if (text === undefined) throw new Error(`Missing document ${uri}`);
+    const shown = editor(uri, text, column);
+    if (!options.preserveFocus || window.activeTextEditor?.viewColumn === column) window.activeTextEditor = shown;
+    window.visibleTextEditors = window.visibleTextEditors.filter((e) => e.viewColumn !== column);
     window.visibleTextEditors.push(shown);
+    workspace.textDocuments.push(shown.document);
     return shown;
   },
-  tabGroups: { all: [] },
+  tabGroups: {
+    get activeTabGroup() { return { viewColumn: window.activeTextEditor?.viewColumn ?? 1 }; },
+    get all(): { viewColumn: number; tabs: Tab[] }[] {
+      return window.visibleTextEditors.map(({ viewColumn, document }) => ({
+        viewColumn, tabs: [{ input: new TabInputText(document.uri) }],
+      }));
+    },
+    async close(tabs: Tab[], _preserveFocus: boolean) {
+      const closed = new Set(tabs.map(({ input }) => input.uri));
+      window.visibleTextEditors = window.visibleTextEditors.filter((e) => !closed.has(e.document.uri));
+      workspace.textDocuments = workspace.textDocuments.filter((doc) => !closed.has(doc.uri));
+      if (window.activeTextEditor && closed.has(window.activeTextEditor.document.uri)) {
+        window.activeTextEditor = window.visibleTextEditors[0];
+      }
+      return true;
+    },
+  },
   onDidChangeActiveTextEditor(cb: typeof handlers.activate) { handlers.activate = cb; },
   onDidChangeVisibleTextEditors: noop,
   onDidChangeTextEditorSelection: noop,
@@ -72,9 +125,24 @@ export const window = {
 export const workspace = {
   workspaceFolders: [] as { uri: Uri }[],
   textDocuments: [] as Editor["document"][],
+  openTextDocument: async (uri: Uri) => ({ uri }),
   getConfiguration: () => ({ get: (key: string) => key === "baseUrl" ? "https://example.invalid" : "test" }),
-  registerTextDocumentContentProvider(_scheme: string, provider: typeof handlers.committed) { handlers.committed = provider; },
-  createFileSystemWatcher: () => ({ ...disposable, onDidCreate: noop, onDidChange: noop, onDidDelete: noop }),
+  registerTextDocumentContentProvider(_scheme: string, provider: typeof handlers.committed & { onDidChange: EventEmitter<Uri>["event"] }) {
+    handlers.committed = provider;
+    return provider.onDidChange((uri) => {
+      const doc = workspace.textDocuments.find((doc) => doc.uri === uri);
+      const text = provider.provideTextDocumentContent(uri);
+      if (doc && text !== undefined && doc.text !== text) {
+        doc.text = text;
+        handlers.change({ document: doc, contentChanges: [{}] });
+      }
+    });
+  },
+  createFileSystemWatcher(pattern: RelativePattern) {
+    const event = new EventEmitter<Uri>();
+    watchers.set(pattern, event);
+    return { onDidCreate: noop, onDidChange: event.event, onDidDelete: noop, dispose: () => watchers.delete(pattern) };
+  },
   onDidChangeTextDocument(cb: typeof handlers.change) { handlers.change = cb; },
   onDidCloseTextDocument: noop,
   onDidChangeConfiguration: noop,

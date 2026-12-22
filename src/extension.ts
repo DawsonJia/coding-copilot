@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import * as vscode from "vscode";
 import { toTheirsLine, type Block } from "./blocks.ts";
-import { gitDir, listBranches, pathToRoot, type Branch } from "./git.ts";
+import { gitDir, listBranches, pathToRoot } from "./git.ts";
 import { ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
 import { Session, todoCount, type FileState } from "./session.ts";
 
@@ -12,6 +12,10 @@ const JUDGE_DELAY_MS = 1500;
 const COMPARISON_TIMEOUT_MS = 60_000;
 // Read-only documents for a branch that has no files on disk, at /<branch>/<path>.
 const COMMITTED_SCHEME = "coding-copilot";
+// Git stores refs in loose files, packed-refs or reftable. A linked worktree has its own HEAD.
+// Directory removal can arrive as a single event for the parent.
+const GIT_METADATA = "{HEAD,refs/heads/**,packed-refs,reftable/tables.list," +
+  "worktrees,worktrees/*,worktrees/*/HEAD,worktrees/*/gitdir,worktrees/*/reftable/tables.list}";
 
 // TODO(security): the API key is stored as plain text in the user's settings.json, move it to SecretStorage.
 function modelConfig(): ModelConfig {
@@ -46,11 +50,15 @@ interface Run {
   path: string;
 }
 
+/** Where their side is read from. */
+type Source = Pick<Session, "branch" | "worktree">;
+
 class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocumentContentProvider, vscode.Disposable {
   #session: Session | undefined;
   #current: string | undefined;
   #theirsColumn: vscode.ViewColumn | undefined;
   #watchers: vscode.Disposable[] = [];
+  #worktreeWatch: { path: string; watcher: vscode.Disposable } | undefined;
 
   #edits = new Map<string, NodeJS.Timeout>();
   // A block array belongs to one snapshot. Session preserves it across unchanged refreshes.
@@ -96,25 +104,25 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       return;
     }
     const picked = await vscode.window.showQuickPick(
-      branches.map((branch) => ({ label: branch.name, description: branch.worktree ?? "committed changes only", branch })),
+      branches.map(({ name, worktree }) => ({ label: name, description: worktree ?? "committed changes only" })),
       { placeHolder: "Select a branch to compare with" },
     );
-    if (picked) await this.follow(root, picked.branch);
+    if (picked) await this.follow(root, picked.label);
   }
 
-  async follow(root: string, branch: Branch): Promise<void> {
-    this.stop();
+  async follow(root: string, branch: string): Promise<void> {
+    this.#reset();
     const session = new Session(root, branch);
     this.#session = session;
-    this.#log.info(`following ${branch.name} in ${branch.worktree ?? "its commits"}`);
+    this.#log.info(`following ${branch}`);
     const shared = await gitDir(root);
     if (this.#session !== session) return;
-    // New commits on any branch, and any worktree that starts or stops using one.
-    this.#watch(shared, () => this.#scheduleRefresh(), "{HEAD,worktrees/*/HEAD,refs/heads/**}");
-    if (branch.worktree !== undefined) this.#watch(branch.worktree, () => this.#scheduleRefresh());
-    this.#watch(root, (uri) => {
-      if (session.fileAt(uri)) this.#scheduleRefresh();
-    });
+    this.#watchers = [
+      this.#watch(shared, () => this.#scheduleRefresh(), GIT_METADATA),
+      this.#watch(root, (uri) => {
+        if (session.fileAt(uri)) this.#scheduleRefresh();
+      }),
+    ];
     this.#status.show();
     await this.refresh();
   }
@@ -122,9 +130,16 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   async refresh(): Promise<void> {
     const session = this.#session;
     if (!session) return;
+    const previousWorktree = session.worktree;
     let result;
     try {
-      result = await session.refresh(openText);
+      result = await session.refresh(openText, (path) => {
+        if (this.#session !== session || this.#worktreeWatch?.path === path) return;
+        this.#worktreeWatch?.watcher.dispose();
+        this.#worktreeWatch = path === undefined
+          ? undefined
+          : { path, watcher: this.#watch(path, () => this.#scheduleRefresh()) };
+      });
     } catch (error) {
       if (!(error instanceof Error && "cmd" in error)) throw error;
       if (this.#session !== session) return;
@@ -134,12 +149,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     }
     if (this.#session !== session || result === "superseded") return;
     if (result === "deleted") {
-      this.stop();
+      await this.stop();
       void vscode.window.showInformationMessage(`Stopped following ${session.branch}. The branch no longer exists.`);
-      return;
-    }
-    if (result !== "updated") {
-      await this.follow(session.root, result.movedTo);
       return;
     }
     for (const { uri } of vscode.workspace.textDocuments) {
@@ -147,7 +158,14 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     }
     if (this.#current && !session.files.has(this.#current)) this.#current = undefined;
     if (!this.#current) await this.activate(vscode.window.activeTextEditor);
+    else if (previousWorktree !== session.worktree) {
+      // Nobody asked for a pane here, so only replace the outdated one, and only where it is still visible.
+      const outdated = this.#theirsEditor({ branch: session.branch, worktree: previousWorktree });
+      if (outdated?.viewColumn && this.#file?.theirsExists) await this.#showTheirs(session, this.#current, outdated.viewColumn);
+    }
+    if (this.#session !== session) return;
     this.#changed();
+    await this.#closeStalePreviews();
   }
 
   /** Unlike a refresh caused by file events, this also retries a failed or incomplete comparison. */
@@ -163,12 +181,19 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     await this.refresh();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    this.#reset();
+    await this.#closeStalePreviews();
+  }
+
+  #reset(): void {
     this.#session = undefined;
     this.#current = undefined;
     this.#theirsColumn = undefined;
     this.#watchers.forEach((watcher) => watcher.dispose());
     this.#watchers = [];
+    this.#worktreeWatch?.watcher.dispose();
+    this.#worktreeWatch = undefined;
     this.#edits.forEach((timer) => clearTimeout(timer));
     this.#edits.clear();
     clearTimeout(this.#refreshTimer);
@@ -190,7 +215,9 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       this.#theirsColumn !== undefined && vscode.window.tabGroups.activeTabGroup.viewColumn === this.#theirsColumn
         ? vscode.ViewColumn.One
         : vscode.ViewColumn.Active;
-    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(target), { viewColumn });
+    const editor = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(target), { viewColumn });
+    // No editor event follows if my file was active already, but their pane may have been closed.
+    await this.activate(editor);
   }
 
   // --- Editor events ---
@@ -203,19 +230,25 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     this.#current = file.path;
     if (!this.#edits.has(file.path)) session.updateMine(file, editor.document.getText());
     this.#changed();
-    if (file.theirsExists && !this.#theirsEditor()) {
+    const existing = this.#theirsEditor();
+    if (existing) this.#theirsColumn = existing.viewColumn;
+    else if (file.theirsExists) {
       const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#theirsColumn);
       const viewColumn =
         paneIsOpen && this.#theirsColumn !== editor.viewColumn ? this.#theirsColumn! : vscode.ViewColumn.Beside;
-      const shown = await vscode.window.showTextDocument(this.#theirsUri(session, file.path), {
-        viewColumn,
-        preserveFocus: true,
-        preview: true,
-      });
-      if (this.#session !== session || this.#current !== file.path) return;
-      this.#theirsColumn = shown.viewColumn;
-      this.editorsChanged();
+      await this.#showTheirs(session, file.path, viewColumn);
     }
+  }
+
+  async #showTheirs(session: Session, path: string, viewColumn: vscode.ViewColumn): Promise<void> {
+    const shown = await vscode.window.showTextDocument(this.#theirsUri(session, path), {
+      viewColumn,
+      preserveFocus: true,
+      preview: true,
+    });
+    if (this.#session !== session || this.#current !== path) return;
+    this.#theirsColumn = shown.viewColumn;
+    this.editorsChanged();
   }
 
   edited(document: vscode.TextDocument): void {
@@ -274,9 +307,20 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   /** Their side as of the last refresh, so its lines always match the blocks. */
   provideTextDocumentContent(uri: vscode.Uri): string | undefined {
     const session = this.#session;
-    if (!session) return undefined;
+    if (!session || session.worktree !== undefined) return undefined;
     const prefix = `/${session.branch}/`;
-    return uri.path.startsWith(prefix) ? session.files.get(uri.path.slice(prefix.length))?.theirsText : undefined;
+    if (!uri.path.startsWith(prefix)) return undefined;
+    const file = session.files.get(uri.path.slice(prefix.length));
+    return file?.theirsExists ? file.theirsText : undefined;
+  }
+
+  // Returning undefined from the provider leaves the previous contents in an open document.
+  async #closeStalePreviews(): Promise<void> {
+    const stale = vscode.window.tabGroups.all.flatMap((group) => group.tabs).filter(({ input }) =>
+      input instanceof vscode.TabInputText && input.uri.scheme === COMMITTED_SCHEME &&
+      this.provideTextDocumentContent(input.uri) === undefined
+    );
+    if (stale.length) await vscode.window.tabGroups.close(stale, true);
   }
 
   // --- Tree ---
@@ -313,16 +357,15 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     return active && this.#isMine(active) ? active : vscode.window.visibleTextEditors.find((e) => this.#isMine(e));
   }
 
-  #theirsUri({ branch, worktree }: Session, path: string): vscode.Uri {
+  #theirsUri({ branch, worktree }: Source, path: string): vscode.Uri {
     return worktree === undefined
       ? vscode.Uri.from({ scheme: COMMITTED_SCHEME, path: `/${branch}/${path}` })
       : vscode.Uri.file(join(worktree, path));
   }
 
-  #theirsEditor(): vscode.TextEditor | undefined {
-    const file = this.#file;
-    if (!file) return undefined;
-    const uri = this.#theirsUri(this.#session!, file.path).toString();
+  #theirsEditor(source: Source | undefined = this.#session): vscode.TextEditor | undefined {
+    if (!source || this.#current === undefined) return undefined;
+    const uri = this.#theirsUri(source, this.#current).toString();
     return vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === uri);
   }
 
@@ -509,16 +552,16 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     if (vscode.window.activeTextEditor !== theirs) theirs.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
   }
 
-  #watch(folder: string, onChange: (uri: vscode.Uri) => void, pattern = "**/*"): void {
+  #watch(folder: string, onChange: (uri: vscode.Uri) => void, pattern = "**/*"): vscode.Disposable {
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(folder), pattern));
     watcher.onDidCreate(onChange);
     watcher.onDidChange(onChange);
     watcher.onDidDelete(onChange);
-    this.#watchers.push(watcher);
+    return watcher;
   }
 
   dispose(): void {
-    this.stop();
+    this.#reset();
     for (const item of [this.#log, this.#treeChanged, this.#committedChanged, this.#diagnostics, this.#status, this.#todoInTheirs, this.#todoInMine, this.#differentInTheirs, this.#hintInMine, this.#cursorInTheirs]) {
       item.dispose();
     }

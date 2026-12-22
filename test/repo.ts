@@ -16,12 +16,12 @@ export function commit(cwd: string): void {
   git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "test", "--no-gpg-sign");
 }
 
-export async function repo(t: TestContext) {
+export async function repo(t: TestContext, refFormat: "files" | "reftable" = "files") {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "coding-copilot-")));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const mine = join(dir, "mine");
   const theirs = join(dir, "theirs");
-  git(dir, "init", "-q", "-b", "main", mine);
+  git(dir, "init", "-q", "-b", "main", `--ref-format=${refFormat}`, mine);
   await writeFile(join(mine, "file"), "base\n");
   await writeFile(join(mine, "empty"), "");
   commit(mine);
@@ -32,6 +32,6 @@ export async function repo(t: TestContext) {
     { name: "main", commit: head, current: true, worktree: undefined },
     { name: "theirs", commit: head, current: false, worktree: theirs },
   ]);
-  const session = new Session(mine, branches[1]!);
+  const session = new Session(mine, "theirs");
   return { mine, theirs, session };
 }

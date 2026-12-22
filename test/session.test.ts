@@ -1,12 +1,25 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { mkdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { gitDir, listBranches } from "../src/git.ts";
 import { Session, todoCount } from "../src/session.ts";
 import { commit, git, repo } from "./repo.ts";
 
 const diskOnly = () => undefined;
+
+// Observe the real Git reads without a timing assumption or a hook in production code.
+function onGit(t: TestContext, observe: (args: string[]) => void) {
+  const spawned = channel("tracing:child_process.spawn:end");
+  const listener = (event: unknown) => {
+    const { process } = event as { process: ChildProcess };
+    if (process.spawnfile === "git") observe(process.spawnargs.slice(1));
+  };
+  spawned.subscribe(listener);
+  t.after(() => { spawned.unsubscribe(listener); });
+}
 
 test("empty file additions and deletions require the corresponding disk change", async (t) => {
   const { mine, theirs, session } = await repo(t);
@@ -56,12 +69,9 @@ test("commits I made after the branch forked are not shown as its changes", asyn
   await writeFile(join(mine, "mine-only"), "mine\n");
   commit(mine);
   await writeFile(join(mine, "file"), "my uncommitted draft\n");
-  const result = await session.refresh(diskOnly);
-  assert.ok(typeof result === "object");
-  const committed = new Session(mine, result.movedTo);
-  assert.equal(await committed.refresh(diskOnly), "updated");
-  assert.deepEqual([...committed.files.keys()], ["file"]);
-  assert.deepEqual(committed.files.get("file")?.mine, ["my uncommitted draft", ""]);
+  assert.equal(await session.refresh(diskOnly), "updated");
+  assert.deepEqual([...session.files.keys()], ["file"]);
+  assert.deepEqual(session.files.get("file")?.mine, ["my uncommitted draft", ""]);
 });
 
 test("a branch that is not checked out is read from its latest commit", async (t) => {
@@ -78,7 +88,7 @@ test("a branch that is not checked out is read from its latest commit", async (t
 
   const branch = (await listBranches(mine)).find(({ name }) => name === "ai/work")!;
   assert.equal(branch.worktree, undefined);
-  const session = new Session(mine, branch);
+  const session = new Session(mine, branch.name);
   assert.equal(await session.refresh(diskOnly), "updated");
   assert.deepEqual([...session.files.keys()].sort(), ["[id].ts", "empty", "file"]);
   assert.equal(session.files.get("file")?.theirsText, "changed\n");
@@ -99,32 +109,93 @@ test("a branch that is not checked out is read from its latest commit", async (t
 
 test("a branch is followed to where it is checked out, never showing another branch's files", async (t) => {
   const { mine, theirs, session } = await repo(t);
-  const follow = async (from: Session) => {
-    const result = await from.refresh(diskOnly);
-    assert.ok(typeof result === "object", String(result));
-    assert.equal(from.files.size, 0);
-    const next = new Session(mine, result.movedTo);
-    assert.equal(await next.refresh(diskOnly), "updated");
-    return next;
-  };
   assert.equal(await gitDir(theirs), join(mine, ".git"));
+  assert.equal(await session.refresh(diskOnly), "updated");
+  assert.equal(session.worktree, theirs);
   git(theirs, "switch", "-qc", "unrelated");
   await writeFile(join(theirs, "unrelated"), "new");
-  const committed = await follow(session);
-  assert.equal(committed.worktree, undefined);
-  assert.equal(committed.files.size, 0);
+  assert.equal(await session.refresh(diskOnly), "updated");
+  assert.equal(session.worktree, undefined);
+  assert.equal(session.files.size, 0);
 
   git(theirs, "switch", "-q", "theirs");
-  const live = await follow(committed);
-  assert.equal(live.worktree, theirs);
-  assert.deepEqual([...live.files.keys()], ["unrelated"]);
+  assert.equal(await session.refresh(diskOnly), "updated");
+  assert.equal(session.worktree, theirs);
+  assert.deepEqual([...session.files.keys()], ["unrelated"]);
 
   await rm(theirs, { recursive: true });
-  const result = await live.refresh(diskOnly);
-  assert.ok(typeof result === "object" && result.movedTo.worktree === undefined);
+  assert.equal(await session.refresh(diskOnly), "updated");
+  assert.equal(session.worktree, undefined);
+  assert.equal(session.files.size, 0);
   git(mine, "worktree", "prune");
   git(mine, "branch", "-D", "theirs");
-  assert.equal(await live.refresh(diskOnly), "deleted");
+  assert.equal(await session.refresh(diskOnly), "deleted");
+});
+
+test("a ref moved or deleted during a read never publishes the stale commit", async (t) => {
+  const { mine, theirs, session } = await repo(t);
+  await writeFile(join(theirs, "file"), "first");
+  commit(theirs);
+  git(theirs, "switch", "-q", "--detach");
+  await writeFile(join(theirs, "file"), "second");
+  commit(theirs);
+  const next = git(theirs, "rev-parse", "HEAD");
+  let changeRef: (() => void) | undefined = () => git(mine, "branch", "-f", "theirs", next);
+  onGit(t, ([command]) => {
+    if (command !== "diff") return;
+    changeRef?.();
+    changeRef = undefined;
+  });
+
+  const openText = t.mock.fn(diskOnly);
+  assert.equal(await session.refresh(openText), "updated");
+  assert.equal(openText.mock.callCount(), 1);
+  assert.equal(session.files.get("file")?.theirsText, "second");
+
+  changeRef = () => git(mine, "branch", "-D", "theirs");
+  assert.equal(await session.refresh(openText), "deleted");
+  assert.equal(openText.mock.callCount(), 1);
+});
+
+test("a superseded refresh leaves its finished reads to the next one", async (t) => {
+  const { theirs, session, mine } = await repo(t);
+  for (let i = 10; i < 34; i++) await writeFile(join(mine, `f${i}`), "base");
+  commit(mine);
+  git(theirs, "reset", "-q", "--hard", "main");
+  for (let i = 10; i < 34; i++) await writeFile(join(theirs, `f${i}`), "changed");
+  const reads: string[] = [];
+  let next: Promise<string> | undefined;
+  onGit(t, ([command, object]) => {
+    if (command !== "show") return;
+    reads.push(object!);
+    // Reading the ninth file means that the first batch of eight is complete.
+    if (reads.length === 9) next = session.refresh(diskOnly);
+  });
+  assert.equal(await session.refresh(diskOnly), "superseded");
+  assert.equal(await next, "updated");
+  assert.equal(session.files.size, 24);
+  for (const object of reads.slice(0, 8)) assert.equal(reads.filter((read) => read === object).length, 1);
+});
+
+test("only the latest snapshot keeps its committed file contents cached", async (t) => {
+  const { mine, theirs, session } = await repo(t);
+  await writeFile(join(theirs, "file"), "first");
+  commit(theirs);
+  git(theirs, "switch", "-q", "--detach");
+  const first = git(mine, "rev-parse", "theirs");
+  const reads: string[] = [];
+  onGit(t, ([command, object]) => {
+    if (command === "show") reads.push(object!);
+  });
+  await session.refresh(diskOnly);
+  reads.length = 0;
+  await session.refresh(diskOnly);
+  assert.equal(reads.length, 0);
+  git(mine, "branch", "-f", "theirs", "main");
+  await session.refresh(diskOnly);
+  git(mine, "branch", "-f", "theirs", first);
+  await session.refresh(diskOnly);
+  assert.ok(reads.includes(`${first}:file`));
 });
 
 test("refresh uses live documents and retains only unchanged diff snapshots", async (t) => {
