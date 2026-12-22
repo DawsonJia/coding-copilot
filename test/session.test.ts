@@ -107,6 +107,22 @@ test("a branch that is not checked out is read from its latest commit", async (t
   assert.equal(session.files.get("file")?.theirsText, "changed again\n");
 });
 
+test("a byte order mark is not part of the text, from disk or from a commit", async (t) => {
+  const { mine, theirs, session } = await repo(t);
+  await writeFile(join(mine, "file"), "\uFEFFbase\n");
+  await writeFile(join(theirs, "file"), "\uFEFFbase\nnew\n");
+  commit(theirs);
+  const check = async () => {
+    assert.equal(await session.refresh(diskOnly), "updated");
+    const file = session.files.get("file")!;
+    assert.equal(file.theirsText, "base\nnew\n");
+    assert.deepEqual(file.mine, ["base", ""]);
+  };
+  await check();
+  git(theirs, "switch", "-q", "--detach");
+  await check();
+});
+
 test("a branch is followed to where it is checked out, never showing another branch's files", async (t) => {
   const { mine, theirs, session } = await repo(t);
   assert.equal(await gitDir(theirs), join(mine, ".git"));

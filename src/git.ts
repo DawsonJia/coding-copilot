@@ -66,8 +66,9 @@ export async function changesSince(root: string, base: string, { commit, worktre
 
 export type FileContent = { kind: "missing" } | { kind: "unsupported" } | { kind: "text"; text: string };
 
+/** A byte order mark belongs to the encoding, and VS Code's documents do not contain it either. */
 function textContent(text: string): FileContent {
-  return text.includes("\0") ? { kind: "unsupported" } : { kind: "text", text };
+  return text.includes("\0") ? { kind: "unsupported" } : { kind: "text", text: text.replace(/^\uFEFF/, "") };
 }
 
 /** What `readContent` would find if `commit` were checked out. */
