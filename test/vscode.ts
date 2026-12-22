@@ -40,7 +40,7 @@ export function changedOnDisk(path: string): void {
 }
 export class ThemeColor {}
 export const StatusBarAlignment = {};
-export const ViewColumn = { Beside: -2 };
+export const ViewColumn = { Active: -1, Beside: -2, One: 1 };
 export const TextEditorRevealType = {};
 export const OverviewRulerLane = {};
 
@@ -62,14 +62,14 @@ export function editor(path: string | Uri, text: string, viewColumn = 1) {
 type Editor = ReturnType<typeof editor>;
 type Tab = { input: TabInputText };
 export const handlers = {
-  commands: new Map<string, () => Promise<void>>(),
+  commands: new Map<string, (...args: string[]) => Promise<void>>(),
   activate: async (_editor: Editor) => {},
   change: (_event: { document: Editor["document"]; contentChanges: object[] }) => {},
   tree: { getChildren: (): FileState[] => [] },
   committed: { provideTextDocumentContent: (_uri: Uri): string | undefined => undefined },
 };
 export const commands = {
-  registerCommand(id: string, action: () => Promise<void>) { handlers.commands.set(id, action); },
+  registerCommand(id: string, action: (...args: string[]) => Promise<void>) { handlers.commands.set(id, action); },
 };
 export const languages = {
   createDiagnosticCollection: () => ({ ...disposable, clear: noop, set: noop }),
@@ -83,8 +83,15 @@ export const window = {
   createStatusBarItem: () => ({ ...disposable, show: noop, hide: noop }),
   showQuickPick: (choices: object[]) => choices[0],
   showInformationMessage: noop,
-  showTextDocument: async (uri: Uri, options: { viewColumn: number; preserveFocus: boolean }) => {
-    const column = options.viewColumn === ViewColumn.Beside ? (window.activeTextEditor?.viewColumn ?? 1) + 1 : options.viewColumn;
+  showTextDocument: async (target: Uri | { uri: Uri }, options: { viewColumn: number; preserveFocus?: boolean }) => {
+    const uri = "uri" in target ? target.uri : target;
+    const active = window.activeTextEditor?.viewColumn ?? 1;
+    const column = { [ViewColumn.Active]: active, [ViewColumn.Beside]: active + 1 }[options.viewColumn] ?? options.viewColumn;
+    const open = window.visibleTextEditors.find((e) => e.viewColumn === column && String(e.document.uri) === String(uri));
+    if (open) {
+      if (!options.preserveFocus) window.activeTextEditor = open;
+      return open;
+    }
     const text = uri.scheme === "file" ? "" : handlers.committed.provideTextDocumentContent(uri);
     if (text === undefined) throw new Error(`Missing document ${uri}`);
     const shown = editor(uri, text, column);
@@ -95,6 +102,7 @@ export const window = {
     return shown;
   },
   tabGroups: {
+    get activeTabGroup() { return { viewColumn: window.activeTextEditor?.viewColumn ?? 1 }; },
     get all(): { viewColumn: number; tabs: Tab[] }[] {
       return window.visibleTextEditors.map(({ viewColumn, document }) => ({
         viewColumn, tabs: [{ input: new TabInputText(document.uri) }],
@@ -117,6 +125,7 @@ export const window = {
 export const workspace = {
   workspaceFolders: [] as { uri: Uri }[],
   textDocuments: [] as Editor["document"][],
+  openTextDocument: async (uri: Uri) => ({ uri }),
   getConfiguration: () => ({ get: (key: string) => key === "baseUrl" ? "https://example.invalid" : "test" }),
   registerTextDocumentContentProvider(_scheme: string, provider: typeof handlers.committed & { onDidChange: EventEmitter<Uri>["event"] }) {
     handlers.committed = provider;

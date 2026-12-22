@@ -50,6 +50,9 @@ interface Run {
   path: string;
 }
 
+/** Where their side is read from. */
+type Source = Pick<Session, "branch" | "worktree">;
+
 class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocumentContentProvider, vscode.Disposable {
   #session: Session | undefined;
   #current: string | undefined;
@@ -128,7 +131,6 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     const session = this.#session;
     if (!session) return;
     const previousWorktree = session.worktree;
-    const previousFile = this.#file;
     let result;
     try {
       result = await session.refresh(openText, (path) => {
@@ -155,10 +157,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       if (uri.scheme === COMMITTED_SCHEME) this.#committedChanged.fire(uri);
     }
     if (this.#current && !session.files.has(this.#current)) this.#current = undefined;
-    // The active editor may still be showing the old worktree. Keep the same pair of panes.
     if (!this.#current) await this.activate(vscode.window.activeTextEditor);
-    else if (previousWorktree !== session.worktree || (!previousFile?.theirsExists && this.#file?.theirsExists)) {
-      await this.activate(this.#mineEditor());
+    else if (previousWorktree !== session.worktree) {
+      // Nobody asked for a pane here, so only replace the outdated one, and only where it is still visible.
+      const outdated = this.#theirsEditor({ branch: session.branch, worktree: previousWorktree });
+      if (outdated?.viewColumn && this.#file?.theirsExists) await this.#showTheirs(session, this.#current, outdated.viewColumn);
     }
     if (this.#session !== session) return;
     this.#changed();
@@ -212,7 +215,9 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       this.#theirsColumn !== undefined && vscode.window.tabGroups.activeTabGroup.viewColumn === this.#theirsColumn
         ? vscode.ViewColumn.One
         : vscode.ViewColumn.Active;
-    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(target), { viewColumn });
+    const editor = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(target), { viewColumn });
+    // No editor event follows if my file was active already, but their pane may have been closed.
+    await this.activate(editor);
   }
 
   // --- Editor events ---
@@ -231,16 +236,19 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#theirsColumn);
       const viewColumn =
         paneIsOpen && this.#theirsColumn !== editor.viewColumn ? this.#theirsColumn! : vscode.ViewColumn.Beside;
-      const shown = await vscode.window.showTextDocument(this.#theirsUri(session, file.path), {
-        viewColumn,
-        // Replacing the focused preview can temporarily leave its column empty.
-        preserveFocus: vscode.window.activeTextEditor?.viewColumn !== viewColumn,
-        preview: true,
-      });
-      if (this.#session !== session || this.#current !== file.path) return;
-      this.#theirsColumn = shown.viewColumn;
-      this.editorsChanged();
+      await this.#showTheirs(session, file.path, viewColumn);
     }
+  }
+
+  async #showTheirs(session: Session, path: string, viewColumn: vscode.ViewColumn): Promise<void> {
+    const shown = await vscode.window.showTextDocument(this.#theirsUri(session, path), {
+      viewColumn,
+      preserveFocus: true,
+      preview: true,
+    });
+    if (this.#session !== session || this.#current !== path) return;
+    this.#theirsColumn = shown.viewColumn;
+    this.editorsChanged();
   }
 
   edited(document: vscode.TextDocument): void {
@@ -349,16 +357,15 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     return active && this.#isMine(active) ? active : vscode.window.visibleTextEditors.find((e) => this.#isMine(e));
   }
 
-  #theirsUri({ branch, worktree }: Session, path: string): vscode.Uri {
+  #theirsUri({ branch, worktree }: Source, path: string): vscode.Uri {
     return worktree === undefined
       ? vscode.Uri.from({ scheme: COMMITTED_SCHEME, path: `/${branch}/${path}` })
       : vscode.Uri.file(join(worktree, path));
   }
 
-  #theirsEditor(): vscode.TextEditor | undefined {
-    const file = this.#file;
-    if (!file) return undefined;
-    const uri = this.#theirsUri(this.#session!, file.path).toString();
+  #theirsEditor(source: Source | undefined = this.#session): vscode.TextEditor | undefined {
+    if (!source || this.#current === undefined) return undefined;
+    const uri = this.#theirsUri(source, this.#current).toString();
     return vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === uri);
   }
 
