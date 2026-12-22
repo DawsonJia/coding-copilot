@@ -299,6 +299,68 @@ test("a committed preview updates in place and closes when the file leaves the d
   assert.deepEqual(window.visibleTextEditors, [a, other]);
 });
 
+test("applying every place makes my file identical to theirs, and hands the focus back", async (t) => {
+  const { mine, theirs } = await repo(t);
+  const a = editor(join(mine, "file"), "base\n");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  await writeFile(join(theirs, "file"), "new\n");
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  const right = window.visibleTextEditors[1]!;
+  const lenses = () => handlers.lenses.provideCodeLenses(right.document);
+  const click = async ({ command }: ReturnType<typeof lenses>[number]) => {
+    window.activeTextEditor = right;
+    await handlers.commands.get(command.command)!(...command.arguments);
+  };
+  const start = async (from: string, to: string) => {
+    a.document.text = from;
+    handlers.change({ document: a.document, contentChanges: [{}] });
+    await writeFile(join(theirs, "file"), to);
+    await handlers.commands.get("codingCopilot.refresh")!();
+  };
+
+  // My file, theirs, and the title and line of each button.
+  const cases: [string, string, [string, number][]][] = [
+    ["base\n", "// why  \nbase\nnew\n", [["应用", 0], ["应用", 2]]],
+    ["base", "base\nnew", [["应用", 1]]],
+    ["base\nmine", "base", [["应用 (删除你这侧 1 行)", 0]]],
+    ["base\nmine\nend", "base\nend", [["应用 (删除你这侧 1 行)", 1]]],
+    ["", "a\n\nb  \n", [["应用", 0]]],
+    ["base\n", "a\nb", [["应用 (替换你这侧 1 行)", 0]]],
+    ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0], ["应用", 1]]],
+    ["b\na\n", "a\nb\n", [["应用", 0], ["应用 (删除你这侧 1 行)", 2]]],
+  ];
+  for (const [from, to, buttons] of cases) {
+    await start(from, to);
+    assert.deepEqual(lenses().map(({ command, range }) => [command.title, range.start.line]), buttons);
+    // Last one first: a button only touches its own place.
+    for (let left = buttons.length; left > 0; left--) {
+      assert.equal(lenses().length, left);
+      await click(lenses().at(-1)!);
+      assert.equal(window.activeTextEditor, a);
+    }
+    assert.deepEqual(lenses(), []);
+    assert.equal(a.document.text, to);
+  }
+
+  await start("base\nend\n", "base\nx\ny\nend\n");
+  await click(lenses()[0]!);
+  assert.deepEqual(a.selection.active, { line: 2, character: 1 });
+
+  await start("base\nend\n", "base\nx\nend\n");
+  const [outdated] = lenses();
+  a.document.text = "typed\nbase\nend\n";
+  handlers.change({ document: a.document, contentChanges: [{}] });
+  await click(outdated!);
+  assert.equal(a.document.text, "typed\nbase\nend\n");
+  assert.deepEqual(handlers.lenses.provideCodeLenses(a.document), []);
+});
+
 test("reftable notifications follow checkout and deletion without manual refresh", { timeout: 5000 }, async (t) => {
   const { mine, theirs } = await repo(t, "reftable");
   await writeFile(join(theirs, "file"), "committed");

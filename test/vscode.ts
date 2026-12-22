@@ -22,7 +22,21 @@ export class Uri {
   static from({ scheme, path }: { scheme: string; path: string }) { return new Uri(scheme, path); }
   toString() { return `${this.scheme}:${this.path}`; }
 }
-export class Range {}
+interface Position { line: number; character: number }
+export class Range {
+  start: Position;
+  end: Position;
+  constructor(...args: [Position, Position] | [number, number, number, number]) {
+    [this.start, this.end] = args.length === 2
+      ? args
+      : [{ line: args[0], character: args[1] }, { line: args[2], character: args[3] }];
+  }
+}
+export class CodeLens {
+  range: Range;
+  command: { title: string; command: string; arguments: unknown[] };
+  constructor(range: Range, command: CodeLens["command"]) { this.range = range; this.command = command; }
+}
 export class TabInputText {
   uri: Uri;
   constructor(uri: Uri) { this.uri = uri; }
@@ -47,11 +61,34 @@ export const OverviewRulerLane = {};
 export function editor(path: string | Uri, text: string, viewColumn = 1) {
   const document = {
     uri: typeof path === "string" ? Uri.file(path) : path, text, getText() { return this.text; },
-    lineCount: 1, lineAt: () => ({ range: { end: {} } }),
+    get lineCount() { return this.text.split("\n").length; },
+    lineAt(line: number) {
+      const length = this.text.split("\n")[line]!.length;
+      return { range: new Range(line, 0, line, length) };
+    },
+    validateRange({ start, end }: Range) {
+      const clamp = ({ line, character }: Position) => {
+        const last = this.lineAt(Math.min(line, this.lineCount - 1)).range.end;
+        return line > last.line ? last : { line, character: Math.min(character, last.character) };
+      };
+      return new Range(clamp(start), clamp(end));
+    },
   };
   const decorations = new Map<object, string[]>();
   return {
-    document, viewColumn, selection: { active: { line: 0 } }, revealRange: noop,
+    document, viewColumn, selection: { active: { line: 0, character: 0 } }, revealRange: noop,
+    async edit(callback: (builder: { replace: (range: Range, text: string) => void }) => void) {
+      callback({
+        replace({ start, end }, text) {
+          const lines = document.text.split("\n");
+          const before = [...lines.slice(0, start.line), lines[start.line]!.slice(0, start.character)].join("\n");
+          const after = [lines[end.line]!.slice(end.character), ...lines.slice(end.line + 1)].join("\n");
+          document.text = before + text + after;
+        },
+      });
+      handlers.change({ document, contentChanges: [{}] });
+      return true;
+    },
     setDecorations(type: object, options: { renderOptions?: { after: { contentText: string } } }[]) {
       decorations.set(type, options.flatMap((o) => o.renderOptions?.after.contentText ?? []));
     },
@@ -62,17 +99,19 @@ export function editor(path: string | Uri, text: string, viewColumn = 1) {
 type Editor = ReturnType<typeof editor>;
 type Tab = { input: TabInputText };
 export const handlers = {
-  commands: new Map<string, (...args: string[]) => Promise<void>>(),
+  commands: new Map<string, (...args: unknown[]) => Promise<void>>(),
   activate: async (_editor: Editor) => {},
   change: (_event: { document: Editor["document"]; contentChanges: object[] }) => {},
   tree: { getChildren: (): FileState[] => [] },
   committed: { provideTextDocumentContent: (_uri: Uri): string | undefined => undefined },
+  lenses: { provideCodeLenses: (_document: Editor["document"]): CodeLens[] => [] },
 };
 export const commands = {
-  registerCommand(id: string, action: (...args: string[]) => Promise<void>) { handlers.commands.set(id, action); },
+  registerCommand(id: string, action: (...args: unknown[]) => Promise<void>) { handlers.commands.set(id, action); },
 };
 export const languages = {
   createDiagnosticCollection: () => ({ ...disposable, clear: noop, set: noop }),
+  registerCodeLensProvider(_selector: object, provider: typeof handlers.lenses) { handlers.lenses = provider; },
 };
 export const window = {
   activeTextEditor: undefined as Editor | undefined,
@@ -83,12 +122,13 @@ export const window = {
   createStatusBarItem: () => ({ ...disposable, show: noop, hide: noop }),
   showQuickPick: (choices: object[]) => choices[0],
   showInformationMessage: noop,
-  showTextDocument: async (target: Uri | { uri: Uri }, options: { viewColumn: number; preserveFocus?: boolean }) => {
+  showTextDocument: async (target: Uri | { uri: Uri }, options: { viewColumn: number; preserveFocus?: boolean; selection?: Range }) => {
     const uri = "uri" in target ? target.uri : target;
     const active = window.activeTextEditor?.viewColumn ?? 1;
     const column = { [ViewColumn.Active]: active, [ViewColumn.Beside]: active + 1 }[options.viewColumn] ?? options.viewColumn;
     const open = window.visibleTextEditors.find((e) => e.viewColumn === column && String(e.document.uri) === String(uri));
     if (open) {
+      if (options.selection) open.selection = { active: options.selection.end };
       if (!options.preserveFocus) window.activeTextEditor = open;
       return open;
     }
