@@ -32,6 +32,6 @@ export async function repo(t: TestContext) {
     { name: "main", commit: head, current: true, worktree: undefined },
     { name: "theirs", commit: head, current: false, worktree: theirs },
   ]);
-  const session = new Session(mine, branches[1]!);
+  const session = new Session(mine, "theirs");
   return { mine, theirs, session };
 }

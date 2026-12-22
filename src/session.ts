@@ -26,19 +26,18 @@ export function todoCount(file: FileState): number {
   return Math.max(todo, Number(file.mineExists !== file.theirsExists));
 }
 
-/** Another branch ("theirs") compared against my workspace ("mine"), read from one fixed place. */
+/** Follow a branch across checkouts, comparing it against my workspace. */
 export class Session {
   files = new Map<string, FileState>();
   readonly root: string;
   readonly branch: string;
-  readonly worktree: string | undefined;
+  worktree: string | undefined;
   #refreshId = 0;
   #committed = new Map<string, FileContent>();
 
-  constructor(root: string, { name, worktree }: Branch) {
+  constructor(root: string, branch: string) {
     this.root = root;
-    this.branch = name;
-    this.worktree = worktree;
+    this.branch = branch;
   }
 
   /** An untitled document can already have the path it will be saved to. */
@@ -78,25 +77,24 @@ export class Session {
     return { loaded, committed };
   }
 
-  /**
-   * Publish only a complete snapshot of the branch. Once the branch is checked out somewhere else,
-   * or nowhere anymore, it takes a new session to follow it there.
-   */
+  /** Watch the source before reading it, then publish its location and files together. */
   async refresh(
     openText: (path: string) => string | undefined,
-  ): Promise<"updated" | "superseded" | "deleted" | { movedTo: Branch }> {
+    watchWorktree?: (path: string | undefined) => void,
+  ): Promise<"updated" | "superseded" | "deleted"> {
     const id = ++this.#refreshId;
     const branch = await this.#locate();
     if (id !== this.#refreshId) return "superseded";
     if (!branch) return "deleted";
-    if (branch.worktree !== this.worktree) return { movedTo: branch };
+    watchWorktree?.(branch.worktree);
     const snapshot = await this.#load(branch, id);
     if (!snapshot || id !== this.#refreshId) return "superseded";
     const after = await this.#locate();
     if (id !== this.#refreshId) return "superseded";
     if (!after) return "deleted";
-    if (after.worktree !== this.worktree) return { movedTo: after };
-    if (after.commit !== branch.commit || after.current !== branch.current) return this.refresh(openText);
+    if (after.worktree !== branch.worktree || after.commit !== branch.commit || after.current !== branch.current) {
+      return this.refresh(openText, watchWorktree);
+    }
 
     const files = new Map<string, FileState>();
     for (const { path, theirs, mine, base } of snapshot.loaded) {
@@ -124,6 +122,7 @@ export class Session {
       });
     }
     this.#committed = snapshot.committed;
+    this.worktree = branch.worktree;
     this.files = files;
     return "updated";
   }

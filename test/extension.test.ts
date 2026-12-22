@@ -193,15 +193,61 @@ test("their pane follows a branch from its worktree to its commits until it is d
 
   await handlers.commands.get("codingCopilot.pickBranch")!();
   assert.deepEqual(panes(), [`file:${join(theirs, "file")}`]);
+  window.activeTextEditor = window.visibleTextEditors[1]!;
   git(mine, "worktree", "remove", "--force", theirs);
   await handlers.commands.get("codingCopilot.refresh")!();
   assert.deepEqual(panes().slice(1), ["coding-copilot:/theirs/file"]);
+  assert.equal(window.activeTextEditor.viewColumn, 2);
+  assert.equal(window.activeTextEditor.document.text, "committed  \n");
+  assert.equal(window.visibleTextEditors.length, 2);
   const content = (path: string) => handlers.committed.provideTextDocumentContent(Uri.from({ scheme: "coding-copilot", path }));
   assert.equal(content("/theirs/file"), "committed  \n");
   assert.equal(content("/other/file"), undefined);
+
+  git(mine, "worktree", "add", "-q", theirs, "theirs");
+  await writeFile(join(theirs, "file"), "live again\n");
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(window.activeTextEditor.document.uri.fsPath, join(theirs, "file"));
+  assert.equal(handlers.tree.getChildren()[0]?.theirsText, "live again\n");
+  assert.equal(window.visibleTextEditors.length, 2);
+  git(theirs, "switch", "-q", "--discard-changes", "--detach", "main");
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(window.activeTextEditor.document.uri.scheme, "coding-copilot");
+  assert.equal(window.activeTextEditor.document.text, "committed  \n");
 
   git(mine, "branch", "-D", "theirs");
   await handlers.commands.get("codingCopilot.refresh")!();
   assert.equal(messages.mock.callCount(), 1);
   assert.deepEqual(handlers.tree.getChildren(), []);
+  assert.deepEqual(window.visibleTextEditors, [a]);
+});
+
+test("a committed preview updates in place and closes when the file leaves the diff", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "first");
+  commit(theirs);
+  git(theirs, "switch", "-q", "--detach");
+  const a = editor(join(mine, "file"), "base\n");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  const right = window.visibleTextEditors[1]!;
+  assert.equal(right.document.text, "first");
+  await writeFile(join(theirs, "file"), "second");
+  commit(theirs);
+  git(mine, "branch", "-f", "theirs", git(theirs, "rev-parse", "HEAD"));
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(right.document.text, "second");
+
+  const other = editor(join(mine, "other"), "unsaved", 3);
+  window.visibleTextEditors.push(other);
+  git(mine, "branch", "-f", "theirs", "main");
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(handlers.tree.getChildren(), []);
+  assert.deepEqual(window.visibleTextEditors, [a, other]);
 });
