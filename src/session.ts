@@ -53,11 +53,13 @@ export class Session {
   async #load(branch: Branch, id: number) {
     const baseCommit = await mergeBase(this.root, branch.commit);
     const paths = await changesSince(this.root, baseCommit, branch);
-    // Reuse immutable contents, but retain only the paths and commits in this snapshot.
+    // Share immutable contents right away, so that a refresh superseding this one resumes from here.
+    // Publishing this snapshot then drops everything outside it.
     const committed = new Map<string, FileContent>();
     const read = async (commit: string, path: string) => {
       const key = `${commit}:${path}`;
       const content = this.#committed.get(key) ?? await readAtCommit(this.root, commit, path);
+      this.#committed.set(key, content);
       committed.set(key, content);
       return content;
     };

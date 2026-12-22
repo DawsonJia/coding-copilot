@@ -157,6 +157,26 @@ test("a ref moved or deleted during a read never publishes the stale commit", as
   assert.equal(openText.mock.callCount(), 1);
 });
 
+test("a superseded refresh leaves its finished reads to the next one", async (t) => {
+  const { theirs, session, mine } = await repo(t);
+  for (let i = 10; i < 34; i++) await writeFile(join(mine, `f${i}`), "base");
+  commit(mine);
+  git(theirs, "reset", "-q", "--hard", "main");
+  for (let i = 10; i < 34; i++) await writeFile(join(theirs, `f${i}`), "changed");
+  const reads: string[] = [];
+  let next: Promise<string> | undefined;
+  onGit(t, ([command, object]) => {
+    if (command !== "show") return;
+    reads.push(object!);
+    // Reading the ninth file means that the first batch of eight is complete.
+    if (reads.length === 9) next = session.refresh(diskOnly);
+  });
+  assert.equal(await session.refresh(diskOnly), "superseded");
+  assert.equal(await next, "updated");
+  assert.equal(session.files.size, 24);
+  for (const object of reads.slice(0, 8)) assert.equal(reads.filter((read) => read === object).length, 1);
+});
+
 test("only the latest snapshot keeps its committed file contents cached", async (t) => {
   const { mine, theirs, session } = await repo(t);
   await writeFile(join(theirs, "file"), "first");
