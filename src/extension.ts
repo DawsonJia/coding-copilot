@@ -1,5 +1,5 @@
-import Anthropic from "@anthropic-ai/sdk";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
 import { toAiLine, type Block } from "./blocks.ts";
 import { otherWorktrees, pathToRoot, type Worktree } from "./git.ts";
@@ -35,6 +35,13 @@ const lineDecoration = (background: string, ruler: string) =>
     overviewRulerLane: vscode.OverviewRulerLane.Full,
   });
 
+/** One attempt to judge one exact comparison. Stays around after a failure so the same content is not retried in a loop. */
+interface Run {
+  comparison: string;
+  abort: AbortController;
+  error?: string;
+}
+
 class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   #session: Session | undefined;
   #current: string | undefined;
@@ -43,9 +50,9 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   /** Keyed by the rendered comparison, so a verdict never outlives the code it was made for. */
   #verdicts = new Map<string, Map<number, Verdict>>();
-  #judging: { comparison: string; abort: AbortController } | undefined;
-  #judgeError: string | undefined;
+  #run: Run | undefined;
 
+  readonly #log = vscode.window.createOutputChannel("Coding Copilot", { log: true });
   readonly #treeChanged = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.#treeChanged.event;
   readonly #diagnostics = vscode.languages.createDiagnosticCollection("codingCopilot");
@@ -53,6 +60,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   readonly #todoInAi = lineDecoration("diffEditor.insertedLineBackground", "editorOverviewRuler.addedForeground");
   readonly #todoInMine = lineDecoration("diffEditor.removedLineBackground", "editorOverviewRuler.deletedForeground");
   readonly #differentInAi = lineDecoration("editor.findMatchHighlightBackground", "editorOverviewRuler.warningForeground");
+  readonly #hintInMine = vscode.window.createTextEditorDecorationType({});
   readonly #cursorInAi = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     border: "1px solid",
@@ -61,7 +69,6 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   readonly #diffSoon = debounce(DIFF_DELAY_MS, () => this.#updateMine());
   readonly #refreshSoon = debounce(REFRESH_DELAY_MS, () => void this.refresh());
-  readonly #judgeSoon = debounce(JUDGE_DELAY_MS, () => void this.#judge());
 
   // --- Commands ---
 
@@ -104,6 +111,12 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     this.#changed();
   }
 
+  /** Unlike a refresh caused by file events, this also retries a failed comparison. */
+  async retry(): Promise<void> {
+    this.#cancelRun();
+    await this.refresh();
+  }
+
   stop(): void {
     this.#session = undefined;
     this.#current = undefined;
@@ -112,8 +125,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     this.#watchers = [];
     this.#diffSoon.cancel();
     this.#refreshSoon.cancel();
-    this.#cancelJudge();
-    this.#judgeError = undefined;
+    this.#cancelRun();
     this.#verdicts.clear();
     this.#status.hide();
     this.#render();
@@ -163,8 +175,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   /** Verdicts of another model or a failed setup no longer count. */
   modelChanged(): void {
-    this.#cancelJudge();
-    this.#judgeError = undefined;
+    this.#cancelRun();
     this.#verdicts.clear();
     this.#changed();
   }
@@ -239,39 +250,36 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   #changed(): void {
     const file = this.#file;
     const comparison = file && this.#compare(file);
-    if (this.#judging?.comparison !== comparison) this.#cancelJudge();
+    if (this.#run?.comparison !== comparison) this.#cancelRun();
     const needsJudge = file?.blocks.some((b) => b.kind === "different") && !this.#verdicts.has(comparison!);
-    if (needsJudge && !this.#judging && modelConfig().apiKey) this.#judgeSoon.schedule();
+    if (needsJudge && !this.#run && modelConfig().apiKey) void this.#judge(file!, comparison!);
     this.#render();
   }
 
   // --- Semantic comparison ---
 
-  #cancelJudge(): void {
-    this.#judgeSoon.cancel();
-    this.#judging?.abort.abort();
-    this.#judging = undefined;
+  #cancelRun(): void {
+    this.#run?.abort.abort();
+    this.#run = undefined;
   }
 
-  async #judge(): Promise<void> {
-    const file = this.#file;
-    if (!file) return;
-    const comparison = this.#compare(file);
+  async #judge(file: FileState, comparison: string): Promise<void> {
     const ids = file.blocks.flatMap((b, id) => (b.kind === "different" ? [id] : []));
-    const run = { comparison, abort: new AbortController() };
-    this.#judging = run;
-    this.#judgeError = undefined;
-    this.#renderStatus();
+    const run: Run = { comparison, abort: new AbortController() };
+    this.#run = run;
     try {
+      await delay(JUDGE_DELAY_MS, undefined, { signal: run.abort.signal });
+      const started = Date.now();
+      this.#log.info(`${file.path}: comparing ${ids.length} hunks`);
       const verdicts = await judge(modelConfig(), comparison, ids, run.abort.signal);
-      if (this.#judging !== run) return;
+      if (this.#run !== run) return;
+      this.#log.info(`${file.path}: done in ${Date.now() - started}ms`);
       this.#verdicts.set(comparison, verdicts);
+      this.#run = undefined;
     } catch (error) {
-      if (this.#judging !== run) return;
-      if (!(error instanceof Anthropic.AnthropicError)) throw error;
-      this.#judgeError = error.message;
-    } finally {
-      if (this.#judging === run) this.#judging = undefined;
+      if (this.#run !== run) return;
+      this.#log.error(error as Error);
+      run.error = (error as Error).message;
     }
     this.#render();
   }
@@ -294,15 +302,14 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
       const { todo, different } = this.#remaining(file);
       parts.push(todo + different === 0 ? "$(check)" : `${todo} todo, ${different} diff`);
     }
-    if (this.#judging) parts.push("$(sync~spin)");
-    if (this.#judgeError) parts.push("$(error) compare failed");
+    if (this.#run) parts.push(this.#run.error ? "$(error) compare failed" : "$(sync~spin)");
     const hasKey = modelConfig().apiKey !== "";
     if (!hasKey) parts.push("$(key) set API key");
     this.#status.command = hasKey
       ? "codingCopilot.pickBranch"
       : { command: "workbench.action.openSettings", title: "Open Settings", arguments: ["codingCopilot.model"] };
     this.#status.text = parts.join(" ");
-    this.#status.tooltip = this.#judgeError ?? this.#session.worktree.path;
+    this.#status.tooltip = this.#run?.error ?? this.#session.worktree.path;
   }
 
   #renderDiagnostics(): void {
@@ -324,6 +331,26 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     this.#diagnostics.set(document.uri, diagnostics);
   }
 
+  /** Says at the end of the line what is known about each place I wrote differently. */
+  #hints(file: FileState, document: vscode.TextDocument): vscode.DecorationOptions[] {
+    const verdicts = this.#verdicts.get(this.#compare(file));
+    const hint = (id: number): { text: string; color: string } => {
+      const verdict = verdicts?.get(id);
+      if (verdict?.equivalent) return { text: "✓ 逻辑一致", color: "editorCodeLens.foreground" };
+      if (verdict) return { text: `✗ ${verdict.difference}`, color: "editorWarning.foreground" };
+      if (!modelConfig().apiKey) return { text: "未设置 API key, 无法比对", color: "editorWarning.foreground" };
+      if (this.#run?.error) return { text: `比对失败: ${this.#run.error}`, color: "editorError.foreground" };
+      return { text: "比对中...", color: "editorCodeLens.foreground" };
+    };
+    return file.blocks.flatMap((block, id) => {
+      if (block.kind !== "different") return [];
+      const { text, color } = hint(id);
+      const { end } = document.lineAt(Math.min(block.mine.start, document.lineCount - 1)).range;
+      const after = { contentText: text, color: new vscode.ThemeColor(color), margin: "0 0 0 2em" };
+      return [{ range: new vscode.Range(end, end), renderOptions: { after } }];
+    });
+  }
+
   #decorate(): void {
     const file = this.#file;
     const verdicts = file && this.#verdicts.get(this.#compare(file));
@@ -335,7 +362,9 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
       });
     const ai = this.#aiEditor();
     for (const editor of vscode.window.visibleTextEditors) {
-      editor.setDecorations(this.#todoInMine, this.#isMine(editor) ? ranges("todo", "mine") : []);
+      const isMine = this.#isMine(editor);
+      editor.setDecorations(this.#todoInMine, isMine ? ranges("todo", "mine") : []);
+      editor.setDecorations(this.#hintInMine, isMine ? this.#hints(file!, editor.document) : []);
       editor.setDecorations(this.#todoInAi, editor === ai ? ranges("todo", "ai") : []);
       editor.setDecorations(this.#differentInAi, editor === ai ? ranges("different", "ai") : []);
       if (editor !== ai) editor.setDecorations(this.#cursorInAi, []);
@@ -364,7 +393,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   dispose(): void {
     this.stop();
-    for (const item of [this.#treeChanged, this.#diagnostics, this.#status, this.#todoInAi, this.#todoInMine, this.#differentInAi, this.#cursorInAi]) {
+    for (const item of [this.#log, this.#treeChanged, this.#diagnostics, this.#status, this.#todoInAi, this.#todoInMine, this.#differentInAi, this.#hintInMine, this.#cursorInAi]) {
       item.dispose();
     }
   }
@@ -376,7 +405,7 @@ export function activate(context: vscode.ExtensionContext): void {
     copilot,
     vscode.window.registerTreeDataProvider("codingCopilot.files", copilot),
     vscode.commands.registerCommand("codingCopilot.pickBranch", () => copilot.pickBranch()),
-    vscode.commands.registerCommand("codingCopilot.refresh", () => copilot.refresh()),
+    vscode.commands.registerCommand("codingCopilot.refresh", () => copilot.retry()),
     vscode.commands.registerCommand("codingCopilot.stop", () => copilot.stop()),
     vscode.commands.registerCommand("codingCopilot.openFile", (file: FileState) => copilot.openMine(file)),
     vscode.window.onDidChangeActiveTextEditor((editor) => copilot.activate(editor)),

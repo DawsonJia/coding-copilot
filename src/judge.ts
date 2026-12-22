@@ -10,6 +10,8 @@ export interface ModelConfig {
   name: string;
 }
 
+const REQUEST_TIMEOUT_MS = 20_000;
+
 const SYSTEM = `A developer is rewriting an AI's code by hand to learn it. You receive one file in which both versions are merged:
 - Plain lines are identical in both versions.
 - <hunk id="N"> holds a place where the versions differ: <mine> is the developer's code, <ai> is the AI's code. Either may be empty.
@@ -51,7 +53,7 @@ export function renderComparison(path: string, blocks: Block[], mine: string[], 
   return [`File: ${path}`, "", ...body].join("\n");
 }
 
-/** Returns one verdict per id. Every failure is an `Anthropic.AnthropicError`. */
+/** Returns one verdict per id. */
 export async function judge(
   config: ModelConfig,
   comparison: string,
@@ -67,7 +69,7 @@ export async function judge(
       messages: [{ role: "user", content: comparison }],
       output_config: { effort: "low", format: zodOutputFormat(Verdicts) },
     },
-    { signal },
+    { signal, timeout: REQUEST_TIMEOUT_MS, maxRetries: 1 },
   );
   if (response.stop_reason !== "end_turn" || !response.parsed_output) {
     throw new Anthropic.AnthropicError(`No usable verdict, stop reason: ${response.stop_reason}`);
