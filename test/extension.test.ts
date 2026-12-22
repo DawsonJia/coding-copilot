@@ -87,3 +87,59 @@ test("editing follows the document, cancels stale comparisons and keeps unchange
   edit("new edit");
   assert.deepEqual(a.hints(), []);
 });
+
+test("deadline, manual retry, late response and malformed success all settle the editor", async (t) => {
+  const { mine, ai } = await repo(t);
+  await writeFile(join(ai, "file"), "target");
+  const a = editor(join(mine, "file"), "mine");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, editor(join(ai, "file"), "target")];
+  const status = { ...window.createStatusBarItem(), text: "" };
+  t.mock.method(window, "createStatusBarItem", () => status);
+  const pending = Promise.withResolvers<Response>();
+  const signals: AbortSignal[] = [];
+  const answer = () => Response.json({
+    stop_reason: "end_turn",
+    content: [{ type: "text", text: '{"verdicts":[{"id":0,"equivalent":true,"difference":""}]}' }],
+  });
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    signals.push(options.signal!);
+    if (signals.length === 1) return pending.promise; // Deliberately ignores abort.
+    if (signals.length === 2) return Response.json({});
+    return answer();
+  });
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await setImmediate();
+  };
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  await tick(1500);
+  await tick(19_999);
+  assert.match(status.text, /sync~spin/);
+  await tick(1);
+  assert.equal(signals[0]?.aborted, true);
+  assert.match(a.hints()[0]!, /超时/);
+  assert.doesNotMatch(status.text, /sync~spin/);
+  await handlers.activate(a);
+  await tick(120_000);
+  assert.equal(signals.length, 1);
+
+  await handlers.commands.get("codingCopilot.refresh")!();
+  await tick(1500);
+  assert.match(a.hints()[0]!, /HTTP 200.*content/);
+  assert.match(status.text, /compare failed/);
+  pending.resolve(answer());
+  await tick(1);
+  assert.match(a.hints()[0]!, /HTTP 200.*content/);
+
+  await handlers.commands.get("codingCopilot.refresh")!();
+  await tick(1500);
+  assert.deepEqual(a.hints(), ["✓ 逻辑一致"]);
+  assert.doesNotMatch(status.text, /sync~spin|compare failed/);
+  assert.equal(signals.length, 3);
+});

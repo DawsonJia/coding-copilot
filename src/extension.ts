@@ -1,9 +1,10 @@
-import Anthropic from "@anthropic-ai/sdk";
 import { dirname, join } from "node:path";
 import * as vscode from "vscode";
 import { toAiLine, type Block } from "./blocks.ts";
 import { headFile, otherWorktrees, pathToRoot, type Worktree } from "./git.ts";
-import { judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
+import {
+  COMPARISON_TIMEOUT_MS, ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict,
+} from "./judge.ts";
 import { Session, todoCount, type FileState } from "./session.ts";
 
 const DIFF_DELAY_MS = 150;
@@ -30,12 +31,17 @@ const lineDecoration = (background: string, ruler: string) =>
     overviewRulerLane: vscode.OverviewRulerLane.Full,
   });
 
-/** One attempt to judge one exact comparison. Stays around after a failure so the same content is not retried in a loop. */
+type Outcome =
+  | { verdicts: Map<number, Verdict>; error?: never }
+  | { error: string; verdicts?: never };
+
+/** Only a scheduled or in-flight comparison can own a timer and a controller. */
 interface Run {
   blocks: Block[];
   timer: NodeJS.Timeout;
   abort: AbortController;
-  error?: string;
+  started?: number;
+  path: string;
 }
 
 class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
@@ -46,7 +52,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   #edits = new Map<string, NodeJS.Timeout>();
   // A block array belongs to one snapshot. Session preserves it across unchanged refreshes.
-  #verdicts = new WeakMap<Block[], Map<number, Verdict>>();
+  #outcomes = new WeakMap<Block[], Outcome>();
   #run: Run | undefined;
 
   readonly #log = vscode.window.createOutputChannel("Coding Copilot", { log: true });
@@ -133,7 +139,10 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   /** Unlike a refresh caused by file events, this also retries a failed comparison. */
   async retry(): Promise<void> {
+    const file = this.#file;
+    if (file && this.#outcomes.get(file.blocks)?.error) this.#outcomes.delete(file.blocks);
     this.#cancelRun();
+    this.#render();
     await this.refresh();
   }
 
@@ -147,7 +156,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     this.#edits.clear();
     clearTimeout(this.#refreshTimer);
     this.#cancelRun();
-    this.#verdicts = new WeakMap();
+    this.#outcomes = new WeakMap();
     this.#status.hide();
     this.#render();
   }
@@ -229,7 +238,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   /** Verdicts of another model or a failed setup no longer count. */
   modelChanged(): void {
     this.#cancelRun();
-    this.#verdicts = new WeakMap();
+    this.#outcomes = new WeakMap();
     this.#changed();
   }
 
@@ -284,13 +293,13 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     return vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === uri);
   }
 
-  #verdictsFor(file: FileState): Map<number, Verdict> | undefined {
-    return this.#edits.has(file.path) ? undefined : this.#verdicts.get(file.blocks);
+  #outcome(file: FileState): Outcome | undefined {
+    return this.#edits.has(file.path) ? undefined : this.#outcomes.get(file.blocks);
   }
 
   /** Blocks I still have to look at. A difference counts until it is judged equivalent. */
   #remaining(file: FileState): { todo: number; different: number } {
-    const verdicts = this.#verdictsFor(file);
+    const verdicts = this.#outcome(file)?.verdicts;
     return {
       todo: todoCount(file),
       different: file.blocks.filter((b, id) => b.kind === "different" && !verdicts?.get(id)?.equivalent).length,
@@ -302,10 +311,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     const ready = file && !this.#edits.has(file.path);
     if (!ready || this.#run?.blocks !== file.blocks) this.#cancelRun();
     if (
-      ready && !this.#run && !this.#verdicts.has(file.blocks) &&
+      ready && !this.#run && !this.#outcomes.has(file.blocks) &&
       file.blocks.some((b) => b.kind === "different") && modelConfig().apiKey
     ) {
       const run: Run = {
+        path: file.path,
         blocks: file.blocks,
         timer: setTimeout(() => void this.#judge(file, run), delay),
         abort: new AbortController(),
@@ -318,31 +328,47 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   // --- Semantic comparison ---
 
   #cancelRun(): void {
-    if (!this.#run) return;
-    clearTimeout(this.#run.timer);
-    this.#run.abort.abort();
+    const run = this.#run;
+    if (!run) return;
     this.#run = undefined;
+    clearTimeout(run.timer);
+    run.abort.abort();
+    if (run.started !== undefined) this.#log.info(`${run.path}: cancelled after ${Date.now() - run.started}ms`);
   }
 
   async #judge(file: FileState, run: Run): Promise<void> {
-    const ids = run.blocks.flatMap((b, id) => (b.kind === "different" ? [id] : []));
-    const comparison = renderComparison(file.path, run.blocks, file.mine, file.ai);
-    const started = Date.now();
-    this.#log.info(`${file.path}: comparing ${ids.length} hunks`);
+    run.started = Date.now();
+    const { signal } = run.abort;
+    let outcome: Outcome | undefined;
     try {
-      const verdicts = await judge(modelConfig(), comparison, ids, run.abort.signal);
-      if (this.#run !== run) return;
-      this.#log.info(`${file.path}: done in ${Date.now() - started}ms`);
-      this.#verdicts.set(run.blocks, verdicts);
-      this.#run = undefined;
+      const ids = run.blocks.flatMap((b, id) => (b.kind === "different" ? [id] : []));
+      const comparison = renderComparison(file.path, run.blocks, file.mine, file.ai);
+      this.#log.info(`${run.path}: comparing ${ids.length} hunks`);
+      // End the wait independently of whether the underlying fetch honours abort.
+      const interrupted = new Promise<never>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      run.timer = setTimeout(() => {
+        run.abort.abort(new ComparisonError(`比对超时 (${COMPARISON_TIMEOUT_MS / 1000}s), 请点 Refresh 重试`));
+      }, COMPARISON_TIMEOUT_MS);
+      const verdicts = await Promise.race([interrupted, judge(modelConfig(), comparison, ids, signal)]);
+      outcome = { verdicts };
     } catch (error) {
-      if (run.abort.signal.aborted && error instanceof Error && error.name === "AbortError") return;
-      if (!(error instanceof Anthropic.AnthropicError || error instanceof SyntaxError)) throw error;
-      if (this.#run !== run) return;
-      this.#log.error(error);
-      run.error = error.message;
+      if (signal.aborted && error === signal.reason && this.#run !== run) return;
+      outcome = { error: failureMessage(error) };
+    } finally {
+      clearTimeout(run.timer);
+      if (this.#run === run) {
+        this.#run = undefined;
+        // An unexpected exception still propagates, but must not strand the UI in "comparing".
+        const result = outcome ?? { error: "比对异常中断, 请检查扩展宿主日志" };
+        this.#outcomes.set(run.blocks, result);
+        const ms = Date.now() - run.started;
+        if (result.error) this.#log.error(`${run.path}: failed after ${ms}ms. ${result.error}`);
+        else this.#log.info(`${run.path}: done in ${ms}ms`);
+        this.#render();
+      }
     }
-    this.#render();
   }
 
   // --- Rendering ---
@@ -363,14 +389,16 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
       const { todo, different } = this.#remaining(file);
       parts.push(todo + different === 0 ? "$(check)" : `${todo} todo, ${different} diff`);
     }
-    if (this.#run) parts.push(this.#run.error ? "$(error) compare failed" : "$(sync~spin)");
+    const error = file && this.#outcome(file)?.error;
+    if (this.#run) parts.push("$(sync~spin)");
+    if (error) parts.push("$(error) compare failed");
     const hasKey = modelConfig().apiKey !== "";
     if (!hasKey) parts.push("$(key) set API key");
     this.#status.command = hasKey
       ? "codingCopilot.pickBranch"
       : { command: "workbench.action.openSettings", title: "Open Settings", arguments: ["codingCopilot.model"] };
     this.#status.text = parts.join(" ");
-    this.#status.tooltip = this.#run?.error ?? this.#session.worktree.path;
+    this.#status.tooltip = error ?? this.#session.worktree.path;
   }
 
   #renderDiagnostics(): void {
@@ -378,7 +406,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     const file = this.#file;
     const document = this.#mineEditor()?.document;
     if (!file || !document) return;
-    const verdicts = this.#verdictsFor(file);
+    const verdicts = this.#outcome(file)?.verdicts;
     if (!verdicts) return;
     const diagnostics = file.blocks.flatMap((block, id) => {
       const verdict = verdicts.get(id);
@@ -395,13 +423,14 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   /** Says at the end of the line what is known about each place I wrote differently. */
   #hints(file: FileState, document: vscode.TextDocument): vscode.DecorationOptions[] {
     if (this.#edits.has(file.path)) return [];
-    const verdicts = this.#verdictsFor(file);
+    const outcome = this.#outcome(file);
+    if (!outcome && !this.#run && modelConfig().apiKey) return [];
     const hint = (id: number): { text: string; color: string } => {
-      const verdict = verdicts?.get(id);
+      const verdict = outcome?.verdicts?.get(id);
       if (verdict?.equivalent) return { text: "✓ 逻辑一致", color: "editorCodeLens.foreground" };
       if (verdict) return { text: `✗ ${verdict.difference}`, color: "editorWarning.foreground" };
       if (!modelConfig().apiKey) return { text: "未设置 API key, 无法比对", color: "editorWarning.foreground" };
-      if (this.#run?.error) return { text: `比对失败: ${this.#run.error}`, color: "editorError.foreground" };
+      if (outcome?.error) return { text: `比对失败: ${outcome.error}`, color: "editorError.foreground" };
       return { text: "比对中...", color: "editorCodeLens.foreground" };
     };
     return file.blocks.flatMap((block, id) => {
@@ -415,7 +444,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   #decorate(): void {
     const file = this.#file;
-    const verdicts = file && this.#verdictsFor(file);
+    const verdicts = file && this.#outcome(file)?.verdicts;
     const ranges = (kind: Block["kind"], side: "mine" | "ai") =>
       (file?.blocks ?? []).flatMap((block, id) => {
         const { start, end } = block[side];
