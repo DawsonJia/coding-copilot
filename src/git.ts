@@ -9,9 +9,14 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout;
 }
 
-export interface Worktree {
-  path: string;
-  branch: string;
+/** A local branch. */
+export interface Branch {
+  name: string;
+  commit: string;
+  /** Checked out in my own directory. */
+  current: boolean;
+  /** Another directory where it is checked out, so its uncommitted changes can be read too. */
+  worktree: string | undefined;
 }
 
 /** `cdup` instead of `toplevel`: keeps the path spelling VS Code uses, even through symlinks. */
@@ -19,59 +24,60 @@ export async function pathToRoot(folder: string): Promise<string> {
   return (await git(folder, "rev-parse", "--show-cdup")).trim();
 }
 
-/** Worktrees other than the one `root` is in, limited to those with a branch checked out. */
-export async function otherWorktrees(root: string): Promise<Worktree[]> {
-  const self = (await git(root, "rev-parse", "--show-toplevel")).trim();
-  const output = await git(root, "worktree", "list", "--porcelain", "-z");
-  return output.split("\0\0").flatMap((entry) => {
+/** Latest commit first. */
+export async function listBranches(root: string): Promise<Branch[]> {
+  const [refs, worktrees] = await Promise.all([
+    git(root, "for-each-ref", "--sort=-committerdate", "--format=%(HEAD)%00%(objectname)%00%(refname)", "refs/heads"),
+    git(root, "worktree", "list", "--porcelain", "-z"),
+  ]);
+  const paths = new Map<string, string>();
+  for (const entry of worktrees.split("\0\0")) {
     const fields = entry.split("\0");
     const path = fields.find((f) => f.startsWith("worktree "))?.slice("worktree ".length);
-    const branch = fields.find((f) => f.startsWith("branch "))?.slice("branch refs/heads/".length);
+    const ref = fields.find((f) => f.startsWith("branch "))?.slice("branch ".length);
     const prunable = fields.some((f) => f.startsWith("prunable"));
-    return path && branch && !prunable && path !== self ? [{ path, branch }] : [];
+    if (path && ref && !prunable) paths.set(ref, path);
+  }
+  return refs.split("\n").filter(Boolean).map((line) => {
+    const [head, commit, ref] = line.split("\0") as [string, string, string];
+    const current = head === "*";
+    return { name: ref.slice("refs/heads/".length), commit, current, worktree: current ? undefined : paths.get(ref) };
   });
 }
 
-export async function headFile(worktree: string): Promise<string> {
-  return (await git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")).trimEnd();
+/** Shared by all worktrees. Holds the branches and the HEAD of every worktree. */
+export async function gitDir(root: string): Promise<string> {
+  return (await git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).trimEnd();
 }
 
-export async function onSelectedBranch(worktree: Worktree): Promise<boolean> {
-  const branch = await git(worktree.path, "branch", "--show-current");
-  return branch.trimEnd() === worktree.branch;
+export async function mergeBase(root: string, commit: string): Promise<string> {
+  return (await git(root, "merge-base", "HEAD", commit)).trim();
 }
 
-export async function mergeBase(root: string, worktree: string): Promise<string> {
-  const mine = (await git(root, "rev-parse", "HEAD")).trim();
-  return (await git(worktree, "merge-base", "HEAD", mine)).trim();
-}
-
-export interface Change {
-  path: string;
-  inBase: boolean;
-}
-
-/** Everything that differs from `base` in the worktree, committed or not. */
-export async function changesSince(worktree: string, base: string): Promise<Change[]> {
-  const [tracked, untracked] = await Promise.all([
-    git(worktree, "diff", "--name-status", "--no-renames", "--ignore-submodules=all", "-z", base),
-    git(worktree, "ls-files", "--others", "--exclude-standard", "-z"),
-  ]);
-  const changes = new Map<string, Change>();
-  for (const path of untracked.split("\0").filter(Boolean)) changes.set(path, { path, inBase: false });
-  const fields = tracked.split("\0");
-  for (let i = 0; i + 1 < fields.length; i += 2) {
-    const path = fields[i + 1]!;
-    changes.set(path, { path, inBase: fields[i] !== "A" });
-  }
-  return [...changes.values()].sort((a, b) => a.path.localeCompare(b.path));
-}
-
-export async function readAtCommit(root: string, commit: string, path: string): Promise<string> {
-  return git(root, "show", `${commit}:${path}`);
+/** Paths that differ from `base` on the branch, including uncommitted ones when it is checked out in a worktree. */
+export async function changesSince(root: string, base: string, { commit, worktree }: Branch): Promise<string[]> {
+  const diff = ["diff", "--name-only", "--no-renames", "--ignore-submodules=all", "-z", base];
+  const lists = worktree === undefined
+    ? [await git(root, ...diff, commit)]
+    : await Promise.all([git(worktree, ...diff), git(worktree, "ls-files", "--others", "--exclude-standard", "-z")]);
+  const paths = new Set(lists.flatMap((list) => list.split("\0").filter(Boolean)));
+  return [...paths].sort((a, b) => a.localeCompare(b));
 }
 
 export type FileContent = { kind: "missing" } | { kind: "unsupported" } | { kind: "text"; text: string };
+
+function textContent(text: string): FileContent {
+  return text.includes("\0") ? { kind: "unsupported" } : { kind: "text", text };
+}
+
+/** What `readContent` would find if `commit` were checked out. */
+export async function readAtCommit(root: string, commit: string, path: string): Promise<FileContent> {
+  const entry = await git(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", path);
+  // "<mode> <type> <object>\t<path>", where a regular file has mode 100644 or 100755.
+  if (entry === "" || entry.startsWith("040000 ")) return { kind: "missing" };
+  if (!entry.startsWith("100")) return { kind: "unsupported" };
+  return textContent(await git(root, "show", `${commit}:${path}`));
+}
 
 /** Only regular text files are supported; submodules, symlinks and binaries are not. */
 export async function readContent(path: string): Promise<FileContent> {
@@ -80,8 +86,7 @@ export async function readContent(path: string): Promise<FileContent> {
     // A directory replacing a tracked file means the file was removed.
     if (stat.isDirectory()) return { kind: "missing" };
     if (!stat.isFile()) return { kind: "unsupported" };
-    const text = await readFile(path, "utf8");
-    return text.includes("\0") ? { kind: "unsupported" } : { kind: "text", text };
+    return textContent(await readFile(path, "utf8"));
   } catch (error) {
     if (error instanceof Error && "code" in error &&
         (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "EISDIR")) {

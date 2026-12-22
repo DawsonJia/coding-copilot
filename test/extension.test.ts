@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ExtensionContext } from "vscode";
-import { repo } from "./repo.ts";
+import { commit, git, repo } from "./repo.ts";
 import { editor, handlers, Uri, window, workspace } from "./vscode.ts";
 
 const hooks = registerHooks({
@@ -36,7 +36,7 @@ test("editing follows the document, cancels stale comparisons and keeps unchange
   workspace.textDocuments = [a.document, b.document];
   activate({ subscriptions: [] } as unknown as ExtensionContext);
   t.after(() => handlers.commands.get("codingCopilot.stop")!());
-  await handlers.commands.get("codingCopilot.pickWorktree")!();
+  await handlers.commands.get("codingCopilot.pickBranch")!();
   await focus(a);
 
   const requests: string[] = [];
@@ -117,7 +117,7 @@ test("deadline, manual retry, late response and malformed success all settle the
     t.mock.timers.tick(ms);
     await setImmediate();
   };
-  await handlers.commands.get("codingCopilot.pickWorktree")!();
+  await handlers.commands.get("codingCopilot.pickBranch")!();
   await tick(1500);
   await tick(59_999);
   assert.match(status.text, /sync~spin/);
@@ -164,7 +164,7 @@ test("a hunk the model skipped is flagged alone, and Refresh asks again", async 
     t.mock.timers.tick(1500);
     await setImmediate();
   };
-  await handlers.commands.get("codingCopilot.pickWorktree")!();
+  await handlers.commands.get("codingCopilot.pickBranch")!();
   await settle();
   assert.deepEqual(a.hints(), ["✓ 逻辑一致", "模型漏判了这一处, 请点 Refresh 重试"]);
   await handlers.commands.get("codingCopilot.refresh")!();
@@ -173,4 +173,35 @@ test("a hunk the model skipped is flagged alone, and Refresh asks again", async 
   await handlers.commands.get("codingCopilot.refresh")!();
   await settle();
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("their pane follows a branch from its worktree to its commits until it is deleted", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "committed  \n");
+  commit(theirs);
+  await writeFile(join(theirs, "file"), "uncommitted\n");
+  const a = editor(join(mine, "file"), "base\n");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  const shown = t.mock.method(window, "showTextDocument");
+  const panes = () => shown.mock.calls.map(({ arguments: [uri] }) => String(uri));
+  const messages = t.mock.method(window, "showInformationMessage");
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  assert.deepEqual(panes(), [`file:${join(theirs, "file")}`]);
+  git(mine, "worktree", "remove", "--force", theirs);
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(panes().slice(1), ["coding-copilot:/theirs/file"]);
+  const content = (path: string) => handlers.committed.provideTextDocumentContent(Uri.from({ scheme: "coding-copilot", path }));
+  assert.equal(content("/theirs/file"), "committed  \n");
+  assert.equal(content("/other/file"), undefined);
+
+  git(mine, "branch", "-D", "theirs");
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(messages.mock.callCount(), 1);
+  assert.deepEqual(handlers.tree.getChildren(), []);
 });

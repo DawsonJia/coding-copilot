@@ -1,6 +1,6 @@
 import { join, relative, sep } from "node:path";
 import { compareWith, splitLines, type Block } from "./blocks.ts";
-import { changesSince, mergeBase, onSelectedBranch, readAtCommit, readContent, type Change, type Worktree } from "./git.ts";
+import { changesSince, listBranches, mergeBase, readAtCommit, readContent, type Branch, type FileContent } from "./git.ts";
 
 const READ_CONCURRENCY = 8;
 
@@ -9,6 +9,7 @@ export interface FileState {
   baseText: string;
   compare: (mine: string[]) => Block[];
   theirs: string[];
+  theirsText: string;
   theirsExists: boolean;
   mine: string[];
   mineExists: boolean;
@@ -25,16 +26,19 @@ export function todoCount(file: FileState): number {
   return Math.max(todo, Number(file.mineExists !== file.theirsExists));
 }
 
-/** Another worktree ("theirs") compared against my workspace ("mine"). */
+/** Another branch ("theirs") compared against my workspace ("mine"), read from one fixed place. */
 export class Session {
   files = new Map<string, FileState>();
   readonly root: string;
-  readonly worktree: Worktree;
+  readonly branch: string;
+  readonly worktree: string | undefined;
   #refreshId = 0;
-  #base?: string;
+  // Commits are immutable, so each file is read from git only once.
+  readonly #committed = new Map<string, FileContent>();
 
-  constructor(root: string, worktree: Worktree) {
+  constructor(root: string, { name, worktree }: Branch) {
     this.root = root;
+    this.branch = name;
     this.worktree = worktree;
   }
 
@@ -44,38 +48,57 @@ export class Session {
     return this.files.get(relative(this.root, uri.fsPath).split(sep).join("/"));
   }
 
-  async #load(base: string, { path, inBase }: Change) {
-    const previous = this.#base === base && this.files.get(path);
-    const [theirs, mine, baseText] = await Promise.all([
-      readContent(join(this.worktree.path, path)),
-      readContent(join(this.root, path)),
-      previous ? previous.baseText : inBase ? readAtCommit(this.root, base, path) : "",
-    ]);
-    return { path, theirs, mine, baseText };
+  async #locate(): Promise<Branch | undefined> {
+    return (await listBranches(this.root)).find(({ name }) => name === this.branch);
   }
 
-  /** Publish only a complete snapshot of the selected branch. */
-  async refresh(openText: (path: string) => string | undefined): Promise<"updated" | "switched" | "superseded"> {
+  async #readCommitted(commit: string, path: string): Promise<FileContent> {
+    const key = `${commit}:${path}`;
+    const content = this.#committed.get(key) ?? (await readAtCommit(this.root, commit, path));
+    this.#committed.set(key, content);
+    return content;
+  }
+
+  async #load(baseCommit: string, { commit, worktree }: Branch, path: string) {
+    const [theirs, mine, base] = await Promise.all([
+      worktree === undefined ? this.#readCommitted(commit, path) : readContent(join(worktree, path)),
+      readContent(join(this.root, path)),
+      this.#readCommitted(baseCommit, path),
+    ]);
+    return { path, theirs, mine, base };
+  }
+
+  /**
+   * Publish only a complete snapshot of the branch. Once the branch is checked out somewhere else,
+   * or nowhere anymore, it takes a new session to follow it there.
+   */
+  async refresh(
+    openText: (path: string) => string | undefined,
+  ): Promise<"updated" | "superseded" | "deleted" | { movedTo: Branch }> {
     const id = ++this.#refreshId;
-    const startedOnBranch = await onSelectedBranch(this.worktree);
+    const branch = await this.#locate();
     if (id !== this.#refreshId) return "superseded";
-    if (!startedOnBranch) return "switched";
-    const base = await mergeBase(this.root, this.worktree.path);
-    const changes = await changesSince(this.worktree.path, base);
+    if (!branch) return "deleted";
+    if (branch.worktree !== this.worktree) return { movedTo: branch };
+    const baseCommit = await mergeBase(this.root, branch.commit);
+    const paths = await changesSince(this.root, baseCommit, branch);
     const loaded = [];
-    for (let i = 0; i < changes.length; i += READ_CONCURRENCY) {
+    for (let i = 0; i < paths.length; i += READ_CONCURRENCY) {
       if (id !== this.#refreshId) return "superseded";
-      const batch = changes.slice(i, i + READ_CONCURRENCY);
-      loaded.push(...(await Promise.all(batch.map((change) => this.#load(base, change)))));
+      const batch = paths.slice(i, i + READ_CONCURRENCY);
+      loaded.push(...(await Promise.all(batch.map((path) => this.#load(baseCommit, branch, path)))));
     }
-    const selected = await onSelectedBranch(this.worktree);
+    const after = await this.#locate();
     if (id !== this.#refreshId) return "superseded";
-    if (!selected) return "switched";
+    // The worktree switched branches while it was being read, so this may be a mix of both.
+    if (after?.worktree !== this.worktree) return this.refresh(openText);
 
     const files = new Map<string, FileState>();
-    for (const { path, theirs, mine, baseText } of loaded) {
-      if (theirs.kind === "unsupported" || mine.kind === "unsupported" || baseText.includes("\0")) continue;
-      const theirsLines = splitLines(theirs.kind === "text" ? theirs.text : "");
+    for (const { path, theirs, mine, base } of loaded) {
+      if (theirs.kind === "unsupported" || mine.kind === "unsupported" || base.kind === "unsupported") continue;
+      const baseText = base.kind === "text" ? base.text : "";
+      const theirsText = theirs.kind === "text" ? theirs.text : "";
+      const theirsLines = splitLines(theirsText);
       const previous = this.files.get(path);
       const compare = previous && previous.baseText === baseText && sameLines(previous.theirs, theirsLines)
         ? previous.compare
@@ -88,13 +111,13 @@ export class Session {
         baseText,
         compare,
         theirs: theirsLines,
+        theirsText,
         theirsExists: theirs.kind === "text",
         mine: mineLines,
         mineExists: mine.kind === "text",
         blocks: unchanged ? previous.blocks : compare(mineLines),
       });
     }
-    this.#base = base;
     this.files = files;
     return "updated";
   }

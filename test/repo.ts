@@ -4,11 +4,16 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { otherWorktrees } from "../src/git.ts";
+import { listBranches } from "../src/git.ts";
 import { Session } from "../src/session.ts";
 
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trimEnd();
+}
+
+export function commit(cwd: string): void {
+  git(cwd, "add", "-A");
+  git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "test", "--no-gpg-sign");
 }
 
 export async function repo(t: TestContext) {
@@ -19,11 +24,14 @@ export async function repo(t: TestContext) {
   git(dir, "init", "-q", "-b", "main", mine);
   await writeFile(join(mine, "file"), "base\n");
   await writeFile(join(mine, "empty"), "");
-  git(mine, "add", ".");
-  git(mine, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base", "--no-gpg-sign");
+  commit(mine);
   git(mine, "worktree", "add", "-q", "-b", "theirs", theirs);
-  const worktrees = await otherWorktrees(mine);
-  assert.deepEqual(worktrees, [{ path: theirs, branch: "theirs" }]);
-  const session = new Session(mine, worktrees[0]!);
+  const head = git(mine, "rev-parse", "HEAD");
+  const branches = await listBranches(mine);
+  assert.deepEqual(branches, [
+    { name: "main", commit: head, current: true, worktree: undefined },
+    { name: "theirs", commit: head, current: false, worktree: theirs },
+  ]);
+  const session = new Session(mine, branches[1]!);
   return { mine, theirs, session };
 }
