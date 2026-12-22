@@ -1,0 +1,39 @@
+# Coding Copilot
+
+让 AI 在 worktree 分支里写代码, 你在自己的分支上照着手写一遍. 插件在旁边同步显示 AI 的版本, 并且只提示逻辑上的差异.
+
+## 使用
+
+1. 让 AI 在单独的 worktree 里工作: `git worktree add ../my-repo-ai -b ai-branch`
+2. 在 VS Code 打开你自己的目录, 执行命令 `Coding Copilot: Select AI Branch`.
+3. 在资源管理器的 `AI Changes` 里点开文件开始写. AI 新建的文件点开后是空文件, 保存时创建.
+
+AI 还没 commit 的改动也会实时显示. 插件不会执行合并, 删除分支等 git 写操作.
+
+| 显示 | 含义 |
+|---|---|
+| AI 侧绿色 | AI 写了, 你还没写 |
+| 你这侧红色 | AI 改掉或删掉了这些行, 你还没动 |
+| AI 侧高亮 | 你写了, 但和 AI 不同 (尚未比对, 或逻辑不等价) |
+| 你这侧波浪线 | 逻辑不等价, 悬停查看说明 |
+| AI 侧边框 | 你的光标对应的位置 |
+
+## 语义比对
+
+停止输入 1.5 秒后, 如果当前文件存在写法不同的地方, 就把两个版本合并成一份发给模型. 变量名, 格式, 注释, log 的差异会被忽略. 还没写的部分不会触发请求.
+
+在 VS Code 设置里搜索 `codingCopilot.model`:
+
+| 设置项 | 默认值 |
+|---|---|
+| `codingCopilot.model.apiKey` | 必填, 不填时只显示 diff, 不做语义比对 |
+| `codingCopilot.model.baseUrl` | `https://api.anthropic.com` |
+| `codingCopilot.model.name` | `claude-haiku-5-5` |
+
+这些是 machine 级设置, 只能写在用户设置里, 不能写进项目的 `.vscode/settings.json`.
+
+服务商需要兼容 Messages API, 并支持其中的 `output_config` (JSON schema 输出和 effort).
+
+## 开发
+
+`pnpm install`, 然后按 F5. 检查: `pnpm typecheck && pnpm test`.
