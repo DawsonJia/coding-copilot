@@ -68,6 +68,9 @@ test("deleting a different base line is my edit, even if all surviving lines cam
   assert.deepEqual(kinds("check()\nlog()", "log()", "check()"), ["different"]);
   assert.deepEqual(kinds("a\nb\nc\nd", "a\nc\nd", "a\nb\nd"), ["different"]);
   assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nc"), []);
+  assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nx\nc"), ["different"]);
+  assert.deepEqual(kinds("a\nb", "a", "a\nx"), ["different"]);
+  assert.deepEqual(kinds("a\n\nc", "a\nc", "a\nx\nc"), ["todo"]);
 });
 
 test("a renamed signature does not send an unwritten body for judgment", () => {
@@ -95,4 +98,22 @@ test("a complete single-line function is compared with its whole body", () => {
 
 test("blank lines shift the cursor without becoming edits", () => {
   assert.equal(toAiLine(blocks("", "a\n\nb\nc", "a\nb\nc"), 2), 1);
+});
+
+test("repeated lines stay between their surrounding unique statements", () => {
+  const mine = "a\n}\nb\n}\nc";
+  const ai = "x\n}\na\n}\nb\n}\nc";
+  const result = blocks(mine, mine, ai);
+  assert.deepEqual(result.map((b) => b.kind), ["todo", "same"]);
+  assert.equal(toAiLine(result, 3), 5);
+  assert.deepEqual(kinds("a\nb", "b\na", "a\nb"), ["different", "different"]);
+});
+
+test("large reverse ordering keeps full ranges and classifies untouched code as todo", () => {
+  const base = Array.from({ length: 4000 }, (_, i) => "value " + i);
+  const result = compareWith(base, base.toReversed())(base);
+  assert.equal(result.at(-1)?.mine.end, base.length);
+  assert.equal(result.at(-1)?.ai.end, base.length);
+  assert.ok(result.some((b) => b.kind === "todo"));
+  assert.ok(result.every((b) => b.kind !== "different"));
 });
