@@ -119,7 +119,7 @@ test("deadline, manual retry, late response and malformed success all settle the
   };
   await handlers.commands.get("codingCopilot.pickBranch")!();
   await tick(1500);
-  await tick(19_999);
+  await tick(59_999);
   assert.match(status.text, /sync~spin/);
   await tick(1);
   assert.equal(signals[0]?.aborted, true);
@@ -142,4 +142,35 @@ test("deadline, manual retry, late response and malformed success all settle the
   assert.deepEqual(a.hints(), ["✓ 逻辑一致"]);
   assert.doesNotMatch(status.text, /sync~spin|compare failed/);
   assert.equal(signals.length, 3);
+});
+
+test("a hunk the model skipped is flagged alone, and Refresh asks again", async (t) => {
+  const { mine, ai } = await repo(t);
+  await writeFile(join(ai, "file"), "a1\nbase\na2");
+  const a = editor(join(mine, "file"), "m1\nbase\nm2");
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, editor(join(ai, "file"), "")];
+  const replies = [[0], [0, 1]];
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    const verdicts = replies[fetch.mock.callCount()]!.map((id) => ({ id, equivalent: true, difference: "" }));
+    return Response.json({ stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify({ verdicts }) }] });
+  });
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const settle = async () => {
+    t.mock.timers.tick(1500);
+    await setImmediate();
+  };
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  await settle();
+  assert.deepEqual(a.hints(), ["✓ 逻辑一致", "模型漏判了这一处, 请点 Refresh 重试"]);
+  await handlers.commands.get("codingCopilot.refresh")!();
+  await settle();
+  assert.deepEqual(a.hints(), ["✓ 逻辑一致", "✓ 逻辑一致"]);
+  await handlers.commands.get("codingCopilot.refresh")!();
+  await settle();
+  assert.equal(fetch.mock.callCount(), 2);
 });
