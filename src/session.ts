@@ -1,11 +1,11 @@
 import { join, relative, sep } from "node:path";
 import * as vscode from "vscode";
-import { computeBlocks, splitLines, type Block } from "./blocks.ts";
+import { compareWith, splitLines, type Block } from "./blocks.ts";
 import { changesSince, mergeBase, readAtCommit, readContent, type Worktree } from "./git.ts";
 
 export interface FileState {
   path: string;
-  base: string[];
+  compare: (mine: string[]) => Block[];
   ai: string[];
   aiExists: boolean;
   mine: string[];
@@ -61,10 +61,11 @@ export class Session {
     for (const { path, ai, mine, baseText } of loaded) {
       if (ai.kind === "unsupported" || mine.kind === "unsupported" || baseText.includes("\0")) continue;
       const mineText = this.#openText(path) ?? (mine.kind === "text" ? mine.text : "");
+      const aiLines = splitLines(ai.kind === "text" ? ai.text : "");
       const file: FileState = {
         path,
-        base: splitLines(baseText),
-        ai: splitLines(ai.kind === "text" ? ai.text : ""),
+        compare: compareWith(splitLines(baseText), aiLines),
+        ai: aiLines,
         aiExists: ai.kind === "text",
         mine: [],
         mineExists: mine.kind === "text",
@@ -78,7 +79,7 @@ export class Session {
 
   updateMine(file: FileState, text: string): void {
     file.mine = splitLines(text);
-    file.blocks = computeBlocks(file.base, file.mine, file.ai);
+    file.blocks = file.compare(file.mine);
   }
 
   /** Unsaved editor content wins over what is on disk. */

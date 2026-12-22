@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { computeBlocks, splitLines, toAiLine } from "../src/blocks.ts";
+import { compareWith, splitLines, toAiLine } from "../src/blocks.ts";
 import { renderComparison } from "../src/judge.ts";
 
 const blocks = (base: string, mine: string, ai: string) =>
-  computeBlocks(splitLines(base), splitLines(mine), splitLines(ai));
+  compareWith(splitLines(base), splitLines(ai))(splitLines(mine));
 const kinds = (base: string, mine: string, ai: string) =>
   blocks(base, mine, ai).map((b) => b.kind).filter((k) => k !== "same");
 
@@ -57,9 +57,42 @@ test("cursor maps by content, not by line number", () => {
 test("comparison marks hunks by block index and keeps todo separate", () => {
   const mine = splitLines("a\ny\nb\nc");
   const ai = splitLines("a\nx\nb\nc\nd");
-  const result = computeBlocks(splitLines("a\nb\nc"), mine, ai);
+  const result = compareWith(splitLines("a\nb\nc"), ai)(mine);
   const text = renderComparison("f.ts", result, mine, ai);
   const id = result.findIndex((b) => b.kind === "different");
   assert.ok(text.includes(`<hunk id="${id}">\n<mine>\ny\n</mine>\n<ai>\nx\n</ai>\n</hunk>`));
   assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<ai>\nd\n</ai>\n</not_written_yet>"));
+});
+
+test("deleting a different base line is my edit, even if all surviving lines came from base", () => {
+  assert.deepEqual(kinds("check()\nlog()", "log()", "check()"), ["different"]);
+  assert.deepEqual(kinds("a\nb\nc\nd", "a\nc\nd", "a\nb\nd"), ["different"]);
+  assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nc"), []);
+});
+
+test("a renamed signature does not send an unwritten body for judgment", () => {
+  const mine = splitLines("function add(left, right) {\n");
+  const ai = splitLines("function add(a, b) {\n  return a + b;\n}\n");
+  const result = compareWith(splitLines(""), ai)(mine);
+  const text = renderComparison("f.ts", result, mine, ai);
+  assert.deepEqual(result.map((b) => b.kind), ["different", "todo"]);
+  assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<ai>\n  return a + b;\n}"));
+});
+
+test("a reordered line is compared once on each side, not counted as unwritten", () => {
+  assert.deepEqual(kinds("", "b\na", "a\nb"), ["different", "different"]);
+  assert.deepEqual(kinds("", "b\na", "a\nb\nb"), ["different", "different", "todo"]);
+  assert.deepEqual(kinds("a\nb", "a\nb", "b\na"), ["todo", "todo"]);
+});
+
+test("cursor stays within the last AI line after an EOF deletion", () => {
+  assert.equal(toAiLine(blocks("a\nb", "a\nb", "a"), 1), 0);
+});
+
+test("a complete single-line function is compared with its whole body", () => {
+  assert.deepEqual(kinds("", "function f() { return 1; }", "function f() {\n  return 1;\n}"), ["different"]);
+});
+
+test("blank lines shift the cursor without becoming edits", () => {
+  assert.equal(toAiLine(blocks("", "a\n\nb\nc", "a\nb\nc"), 2), 1);
 });
