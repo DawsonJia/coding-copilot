@@ -1,9 +1,9 @@
 import { join } from "node:path";
 import * as vscode from "vscode";
-import { toTheirsLine, type Block } from "./blocks.ts";
+import { splitLines, toTheirsLine, type Block } from "./blocks.ts";
 import { gitDir, listBranches, pathToRoot } from "./git.ts";
 import { ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
-import { Session, todoCount, type FileState } from "./session.ts";
+import { sameLines, Session, todoCount, type FileState } from "./session.ts";
 
 const DIFF_DELAY_MS = 150;
 const REFRESH_DELAY_MS = 500;
@@ -27,6 +27,12 @@ function openText(path: string): string | undefined {
   return vscode.workspace.textDocuments
     .find(({ uri }) => (uri.scheme === "file" || uri.scheme === "untitled") && uri.fsPath === path)
     ?.getText();
+}
+
+/** The lines their pane shows, unless they are not the compared ones: it has unsaved edits, or a refresh is still due. */
+function comparedLines(document: vscode.TextDocument, file: FileState): string[] | undefined {
+  const text = document.getText();
+  return sameLines(splitLines(text), file.theirs) ? text.split(/\r?\n/) : undefined;
 }
 
 const lineDecoration = (background: string, ruler: string) =>
@@ -334,11 +340,14 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     const session = this.#session;
     const file = this.#file;
     if (!session || !file || document.uri.toString() !== this.#theirsUri(session, file.path).toString()) return [];
+    if (!comparedLines(document, file)) return [];
     return file.blocks.flatMap((block) => {
       if (block.kind === "same") return [];
-      const replaced = file.mine.slice(block.mine.start, block.mine.end).filter(Boolean).length;
+      const mine = file.mine.slice(block.mine.start, block.mine.end);
       const isDeletion = !file.theirs.slice(block.theirs.start, block.theirs.end).some(Boolean);
-      const title = replaced ? `应用 (${isDeletion ? "删除" : "替换"}你这侧 ${replaced} 行)` : "应用";
+      // What follows the final line break of my file is not a line, although it is shown as one.
+      const replaced = mine.length - Number(block.mine.end === file.mine.length && mine.at(-1) === "");
+      const title = mine.some(Boolean) ? `应用 (${isDeletion ? "删除" : "替换"}你这侧 ${replaced} 行)` : "应用";
       // A deletion at the end of the file has no line of its own.
       const line = Math.min(block.theirs.start, file.theirs.length - 1);
       return [new vscode.CodeLens(new vscode.Range(line, 0, line, 0), { command: "codingCopilot.applyBlock", title, arguments: [block] })];
@@ -349,15 +358,16 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     const session = this.#session;
     const file = this.#file;
     const editor = this.#mineEditor();
-    if (!session || !file || !editor) return;
+    const pane = this.#theirsEditor();
+    if (!session || !file || !editor || !pane) return;
     const { document } = editor;
     session.updateMine(file, document.getText());
-    // The button is from before my latest edit. Its line numbers no longer hold, and a new one is on its way.
-    if (!file.blocks.includes(block)) return;
+    const shown = comparedLines(pane.document, file);
+    // The button is from before the latest edit on either side. It is about to be replaced or removed.
+    if (!shown || !file.blocks.includes(block)) return;
 
     const { start, end } = block.mine;
-    // `file.theirs` has no trailing whitespace, which matters in Markdown for example.
-    const theirs = file.theirsText.split(/\r?\n/).slice(block.theirs.start, block.theirs.end);
+    const theirs = shown.slice(block.theirs.start, block.theirs.end);
     // Lines are replaced with the line break after them. My last line has none, so there it is the one before.
     const atEnd = end === document.lineCount;
     const range = atEnd && start > 0

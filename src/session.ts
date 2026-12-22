@@ -16,7 +16,7 @@ export interface FileState {
   blocks: Block[];
 }
 
-function sameLines(a: string[], b: string[]): boolean {
+export function sameLines(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((line, i) => line === b[i]);
 }
 
