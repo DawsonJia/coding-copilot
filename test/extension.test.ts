@@ -18,14 +18,14 @@ const { activate } = await import("../src/extension.ts");
 hooks.deregister();
 
 test("editing follows the document, cancels stale comparisons and keeps unchanged verdicts", async (t) => {
-  const { mine, ai } = await repo(t);
-  await writeFile(join(ai, "file"), "target");
-  await writeFile(join(ai, "empty"), "other");
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "target");
+  await writeFile(join(theirs, "empty"), "other");
   const a = editor(join(mine, "file"), "base\n");
   const b = editor(join(mine, "empty"), "");
   const focus = async (ed: typeof a) => {
     window.activeTextEditor = ed;
-    window.visibleTextEditors = [ed, editor(join(ai, ed === a ? "file" : "empty"), "")];
+    window.visibleTextEditors = [ed, editor(join(theirs, ed === a ? "file" : "empty"), "")];
     await handlers.activate(ed);
   };
   const edit = (text: string) => {
@@ -36,7 +36,7 @@ test("editing follows the document, cancels stale comparisons and keeps unchange
   workspace.textDocuments = [a.document, b.document];
   activate({ subscriptions: [] } as unknown as ExtensionContext);
   t.after(() => handlers.commands.get("codingCopilot.stop")!());
-  await handlers.commands.get("codingCopilot.pickBranch")!();
+  await handlers.commands.get("codingCopilot.pickWorktree")!();
   await focus(a);
 
   const requests: string[] = [];
@@ -89,13 +89,13 @@ test("editing follows the document, cancels stale comparisons and keeps unchange
 });
 
 test("deadline, manual retry, late response and malformed success all settle the editor", async (t) => {
-  const { mine, ai } = await repo(t);
-  await writeFile(join(ai, "file"), "target");
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "target");
   const a = editor(join(mine, "file"), "mine");
   workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
   workspace.textDocuments = [a.document];
   window.activeTextEditor = a;
-  window.visibleTextEditors = [a, editor(join(ai, "file"), "target")];
+  window.visibleTextEditors = [a, editor(join(theirs, "file"), "target")];
   const status = { ...window.createStatusBarItem(), text: "" };
   t.mock.method(window, "createStatusBarItem", () => status);
   const pending = Promise.withResolvers<Response>();
@@ -117,7 +117,7 @@ test("deadline, manual retry, late response and malformed success all settle the
     t.mock.timers.tick(ms);
     await setImmediate();
   };
-  await handlers.commands.get("codingCopilot.pickBranch")!();
+  await handlers.commands.get("codingCopilot.pickWorktree")!();
   await tick(1500);
   await tick(59_999);
   assert.match(status.text, /sync~spin/);
@@ -145,13 +145,13 @@ test("deadline, manual retry, late response and malformed success all settle the
 });
 
 test("a hunk the model skipped is flagged alone, and Refresh asks again", async (t) => {
-  const { mine, ai } = await repo(t);
-  await writeFile(join(ai, "file"), "a1\nbase\na2");
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "a1\nbase\na2");
   const a = editor(join(mine, "file"), "m1\nbase\nm2");
   workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
   workspace.textDocuments = [a.document];
   window.activeTextEditor = a;
-  window.visibleTextEditors = [a, editor(join(ai, "file"), "")];
+  window.visibleTextEditors = [a, editor(join(theirs, "file"), "")];
   const replies = [[0], [0, 1]];
   const fetch = t.mock.method(globalThis, "fetch", async () => {
     const verdicts = replies[fetch.mock.callCount()]!.map((id) => ({ id, equivalent: true, difference: "" }));
@@ -164,7 +164,7 @@ test("a hunk the model skipped is flagged alone, and Refresh asks again", async 
     t.mock.timers.tick(1500);
     await setImmediate();
   };
-  await handlers.commands.get("codingCopilot.pickBranch")!();
+  await handlers.commands.get("codingCopilot.pickWorktree")!();
   await settle();
   assert.deepEqual(a.hints(), ["✓ 逻辑一致", "模型漏判了这一处, 请点 Refresh 重试"]);
   await handlers.commands.get("codingCopilot.refresh")!();

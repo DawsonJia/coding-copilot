@@ -1,7 +1,7 @@
 {
   "name": "coding-copilot",
   "displayName": "Coding Copilot",
-  "description": "Rewrite AI code by hand: follow the AI worktree side by side and flag only semantic differences.",
+  "description": "Write code by hand next to another worktree and see only the semantic differences.",
   "version": "0.1.0",
   "publisher": "local",
   "private": true,
@@ -16,8 +16,8 @@
   "contributes": {
     "commands": [
       {
-        "command": "codingCopilot.pickBranch",
-        "title": "Select AI Branch",
+        "command": "codingCopilot.pickWorktree",
+        "title": "Select Worktree",
         "category": "Coding Copilot",
         "icon": "$(git-branch)"
       },
@@ -64,20 +64,20 @@
       "explorer": [
         {
           "id": "codingCopilot.files",
-          "name": "AI Changes"
+          "name": "Worktree Changes"
         }
       ]
     },
     "viewsWelcome": [
       {
         "view": "codingCopilot.files",
-        "contents": "Follow the code an AI wrote in another worktree.\n[Select AI Branch](command:codingCopilot.pickBranch)"
+        "contents": "Follow the code in another worktree side by side.\n[Select Worktree](command:codingCopilot.pickWorktree)"
       }
     ],
     "menus": {
       "view/title": [
         {
-          "command": "codingCopilot.pickBranch",
+          "command": "codingCopilot.pickWorktree",
           "when": "view == codingCopilot.files",
           "group": "navigation@1"
         },

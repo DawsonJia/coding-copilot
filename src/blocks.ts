@@ -7,7 +7,7 @@ export interface Range {
 export interface Block {
   kind: "same" | "todo" | "different";
   mine: Range;
-  ai: Range;
+  theirs: Range;
 }
 
 export function splitLines(text: string): string[] {
@@ -72,13 +72,13 @@ function origins(left: string[], right: string[]): Int32Array {
   return result;
 }
 
-/** Keep the AI-to-base alignment across edits to my document. */
-export function compareWith(base: string[], ai: string[]): (mine: string[]) => Block[] {
-  const aiBase = origins(base, ai);
+/** Keep the theirs-to-base alignment across edits to my document. */
+export function compareWith(base: string[], theirs: string[]): (mine: string[]) => Block[] {
+  const theirsBase = origins(base, theirs);
   return (mine) => {
     const mineBase = origins(base, mine);
     const retained = new Set(mineBase);
-    const matches = origins(ai, mine);
+    const matches = origins(theirs, mine);
 
     // Pair unmatched additions one-to-one across hunks. An exact line moved
     // elsewhere in my rewrite is already written, even if its order differs.
@@ -89,26 +89,26 @@ export function compareWith(base: string[], ai: string[]): (mine: string[]) => B
 
     const blocks: Block[] = [];
     let m = 0;
-    let a = 0;
-    function emit(kind: Block["kind"], mineEnd: number, aiEnd: number) {
-      if (m === mineEnd && a === aiEnd) return;
+    let t = 0;
+    function emit(kind: Block["kind"], mineEnd: number, theirsEnd: number) {
+      if (m === mineEnd && t === theirsEnd) return;
       const last = blocks.at(-1);
       // A run of blank lines can change the offset of subsequent matches.
       if (
-        last?.kind === kind && mineEnd - m === aiEnd - a &&
-        last.mine.end - last.mine.start === last.ai.end - last.ai.start
+        last?.kind === kind && mineEnd - m === theirsEnd - t &&
+        last.mine.end - last.mine.start === last.theirs.end - last.theirs.start
       ) {
         last.mine.end = mineEnd;
-        last.ai.end = aiEnd;
+        last.theirs.end = theirsEnd;
       } else {
-        blocks.push({ kind, mine: { start: m, end: mineEnd }, ai: { start: a, end: aiEnd } });
+        blocks.push({ kind, mine: { start: m, end: mineEnd }, theirs: { start: t, end: theirsEnd } });
       }
       m = mineEnd;
-      a = aiEnd;
+      t = theirsEnd;
     }
 
-    function gap(mineEnd: number, aiEnd: number) {
-      if (m === mineEnd && a === aiEnd) return;
+    function gap(mineEnd: number, theirsEnd: number) {
+      if (m === mineEnd && t === theirsEnd) return;
       let written = false;
       let mineCount = 0;
       let lastLine = "";
@@ -118,32 +118,32 @@ export function compareWith(base: string[], ai: string[]): (mine: string[]) => B
         mineCount++;
         if (mineBase[i] === -1) written = true;
       }
-      let aiCount = 0;
-      let reached = a;
-      let lastAiLine = "";
-      for (let i = a; i < aiEnd; i++) {
-        const line = ai[i]!;
+      let theirsCount = 0;
+      let reached = t;
+      let lastTheirsLine = "";
+      for (let i = t; i < theirsEnd; i++) {
+        const line = theirs[i]!;
         if (!line) continue;
-        lastAiLine = line;
+        lastTheirsLine = line;
         const copies = moved.get(line) ?? 0;
         if (copies) moved.set(line, copies - 1);
-        // A base line still present in AI but deleted by me is also my edit.
-        const original = aiBase[i]!;
+        // A base line still present in theirs but deleted by me is also my edit.
+        const original = theirsBase[i]!;
         if (copies || (original !== -1 && !retained.has(original))) written = true;
-        if (++aiCount <= mineCount || copies || original !== -1) reached = i + 1;
+        if (++theirsCount <= mineCount || copies || original !== -1) reached = i + 1;
       }
-      if (!mineCount && !aiCount) return emit("same", mineEnd, aiEnd);
+      if (!mineCount && !theirsCount) return emit("same", mineEnd, theirsEnd);
       // This includes old code both sides removed while I have not typed the replacement yet.
-      if (!written) return emit("todo", mineEnd, aiEnd);
+      if (!written) return emit("todo", mineEnd, theirsEnd);
 
       // At the open end of a rewrite there is no following anchor. Compare
-      // through the lines reached so far, keeping untouched AI additions apart.
-      const atEnd = lastLine.endsWith(lastAiLine.trimStart());
-      if (reached > a && mineEnd === mine.length && !atEnd && ai.slice(reached, aiEnd).some(Boolean)) {
+      // through the lines reached so far, keeping their untouched additions apart.
+      const atEnd = lastLine.endsWith(lastTheirsLine.trimStart());
+      if (reached > t && mineEnd === mine.length && !atEnd && theirs.slice(reached, theirsEnd).some(Boolean)) {
         emit("different", mineEnd, reached);
-        emit("todo", mineEnd, aiEnd);
+        emit("todo", mineEnd, theirsEnd);
       } else {
-        emit("different", mineEnd, aiEnd);
+        emit("different", mineEnd, theirsEnd);
       }
     }
 
@@ -152,16 +152,16 @@ export function compareWith(base: string[], ai: string[]): (mine: string[]) => B
       gap(i, j);
       emit("same", i + 1, j + 1);
     }
-    gap(mine.length, ai.length);
+    gap(mine.length, theirs.length);
     return blocks;
   };
 }
 
-/** Maps a line of my file to the corresponding line of the AI file. */
-export function toAiLine(blocks: Block[], line: number): number {
+/** Maps a line of my file to the corresponding line of theirs. */
+export function toTheirsLine(blocks: Block[], line: number): number {
   const last = blocks.at(-1)!;
   const block = blocks.find(({ mine }) => line < mine.end) ?? last;
-  const lastOffset = Math.max(block.ai.end - block.ai.start - 1, 0);
-  const mapped = block.ai.start + Math.min(Math.max(line - block.mine.start, 0), lastOffset);
-  return Math.min(mapped, last.ai.end - 1);
+  const lastOffset = Math.max(block.theirs.end - block.theirs.start - 1, 0);
+  const mapped = block.theirs.start + Math.min(Math.max(line - block.mine.start, 0), lastOffset);
+  return Math.min(mapped, last.theirs.end - 1);
 }

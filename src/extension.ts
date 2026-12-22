@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import * as vscode from "vscode";
-import { toAiLine, type Block } from "./blocks.ts";
+import { toTheirsLine, type Block } from "./blocks.ts";
 import { headFile, otherWorktrees, pathToRoot, type Worktree } from "./git.ts";
 import { ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
 import { Session, todoCount, type FileState } from "./session.ts";
@@ -47,7 +47,7 @@ interface Run {
 class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   #session: Session | undefined;
   #current: string | undefined;
-  #aiColumn: vscode.ViewColumn | undefined;
+  #theirsColumn: vscode.ViewColumn | undefined;
   #watchers: vscode.Disposable[] = [];
 
   #edits = new Map<string, NodeJS.Timeout>();
@@ -60,11 +60,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   readonly onDidChangeTreeData = this.#treeChanged.event;
   readonly #diagnostics = vscode.languages.createDiagnosticCollection("codingCopilot");
   readonly #status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
-  readonly #todoInAi = lineDecoration("diffEditor.insertedLineBackground", "editorOverviewRuler.addedForeground");
+  readonly #todoInTheirs = lineDecoration("diffEditor.insertedLineBackground", "editorOverviewRuler.addedForeground");
   readonly #todoInMine = lineDecoration("diffEditor.removedLineBackground", "editorOverviewRuler.deletedForeground");
-  readonly #differentInAi = lineDecoration("editor.findMatchHighlightBackground", "editorOverviewRuler.warningForeground");
+  readonly #differentInTheirs = lineDecoration("editor.findMatchHighlightBackground", "editorOverviewRuler.warningForeground");
   readonly #hintInMine = vscode.window.createTextEditorDecorationType({});
-  readonly #cursorInAi = vscode.window.createTextEditorDecorationType({
+  readonly #cursorInTheirs = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     border: "1px solid",
     borderColor: new vscode.ThemeColor("focusBorder"),
@@ -79,7 +79,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   // --- Commands ---
 
-  async pickBranch(): Promise<void> {
+  async pickWorktree(): Promise<void> {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
       void vscode.window.showInformationMessage("Open a folder first.");
@@ -93,7 +93,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     }
     const picked = await vscode.window.showQuickPick(
       worktrees.map((worktree) => ({ label: worktree.branch, description: worktree.path, worktree })),
-      { placeHolder: "Select the branch the AI writes to" },
+      { placeHolder: "Select a worktree to compare with" },
     );
     if (picked) await this.follow(root, picked.worktree);
   }
@@ -153,7 +153,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   stop(): void {
     this.#session = undefined;
     this.#current = undefined;
-    this.#aiColumn = undefined;
+    this.#theirsColumn = undefined;
     this.#watchers.forEach((watcher) => watcher.dispose());
     this.#watchers = [];
     this.#edits.forEach((timer) => clearTimeout(timer));
@@ -172,9 +172,9 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     const uri = vscode.Uri.file(join(session.root, path));
     // An untitled document with a path gets created there on first save.
     const target = file.mineExists ? uri : uri.with({ scheme: "untitled" });
-    // Clicking from the AI pane must not replace the AI pane.
+    // Clicking from their pane must not replace it.
     const viewColumn =
-      this.#aiColumn !== undefined && vscode.window.tabGroups.activeTabGroup.viewColumn === this.#aiColumn
+      this.#theirsColumn !== undefined && vscode.window.tabGroups.activeTabGroup.viewColumn === this.#theirsColumn
         ? vscode.ViewColumn.One
         : vscode.ViewColumn.Active;
     await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(target), { viewColumn });
@@ -190,17 +190,17 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     this.#current = file.path;
     if (!this.#edits.has(file.path)) session.updateMine(file, editor.document.getText());
     this.#changed();
-    if (file.aiExists && !this.#aiEditor()) {
-      const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#aiColumn);
+    if (file.theirsExists && !this.#theirsEditor()) {
+      const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#theirsColumn);
       const viewColumn =
-        paneIsOpen && this.#aiColumn !== editor.viewColumn ? this.#aiColumn! : vscode.ViewColumn.Beside;
+        paneIsOpen && this.#theirsColumn !== editor.viewColumn ? this.#theirsColumn! : vscode.ViewColumn.Beside;
       const shown = await vscode.window.showTextDocument(vscode.Uri.file(join(session.worktree.path, file.path)), {
         viewColumn,
         preserveFocus: true,
         preview: true,
       });
       if (this.#session !== session || this.#current !== file.path) return;
-      this.#aiColumn = shown.viewColumn;
+      this.#theirsColumn = shown.viewColumn;
       this.editorsChanged();
     }
   }
@@ -268,7 +268,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     item.id = file.path;
     item.iconPath = todo + different === 0 ? new vscode.ThemeIcon("check") : vscode.ThemeIcon.File;
     const folder = file.path.split("/").slice(0, -1).join("/");
-    item.description = [folder, todo && `${todo} todo`, different && `${different} diff`, !file.aiExists && "deleted by AI"]
+    item.description = [folder, todo && `${todo} todo`, different && `${different} diff`, !file.theirsExists && "deleted in worktree"]
       .filter(Boolean)
       .join(" · ");
     item.command = { command: "codingCopilot.openFile", title: "Open", arguments: [file.path] };
@@ -290,7 +290,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     return active && this.#isMine(active) ? active : vscode.window.visibleTextEditors.find((e) => this.#isMine(e));
   }
 
-  #aiEditor(): vscode.TextEditor | undefined {
+  #theirsEditor(): vscode.TextEditor | undefined {
     const file = this.#file;
     if (!file) return undefined;
     const uri = vscode.Uri.file(join(this.#session!.worktree.path, file.path)).toString();
@@ -347,7 +347,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     let outcome: Outcome | undefined;
     try {
       const ids = run.blocks.flatMap((b, id) => (b.kind === "different" ? [id] : []));
-      const comparison = renderComparison(file.path, run.blocks, file.mine, file.ai);
+      const comparison = renderComparison(file.path, run.blocks, file.mine, file.theirs);
       this.#log.info(`${run.path}: comparing ${ids.length} hunks`);
       // End the wait independently of whether the underlying fetch honours abort.
       const interrupted = new Promise<never>((_, reject) => {
@@ -400,7 +400,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     const hasKey = modelConfig().apiKey !== "";
     if (!hasKey) parts.push("$(key) set API key");
     this.#status.command = hasKey
-      ? "codingCopilot.pickBranch"
+      ? "codingCopilot.pickWorktree"
       : { command: "workbench.action.openSettings", title: "Open Settings", arguments: ["codingCopilot.model"] };
     this.#status.text = parts.join(" ");
     this.#status.tooltip = error ?? this.#session.worktree.path;
@@ -451,33 +451,33 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   #decorate(): void {
     const file = this.#file;
     const verdicts = file && this.#outcome(file)?.verdicts;
-    const ranges = (kind: Block["kind"], side: "mine" | "ai") =>
+    const ranges = (kind: Block["kind"], side: "mine" | "theirs") =>
       (file?.blocks ?? []).flatMap((block, id) => {
         const { start, end } = block[side];
         const resolved = block.kind === "different" && verdicts?.get(id)?.equivalent;
         return block.kind === kind && !resolved && end > start ? [new vscode.Range(start, 0, end - 1, 0)] : [];
       });
-    const ai = this.#aiEditor();
+    const theirs = this.#theirsEditor();
     for (const editor of vscode.window.visibleTextEditors) {
       const isMine = this.#isMine(editor);
       editor.setDecorations(this.#todoInMine, isMine ? ranges("todo", "mine") : []);
       editor.setDecorations(this.#hintInMine, isMine ? this.#hints(file!, editor.document) : []);
-      editor.setDecorations(this.#todoInAi, editor === ai ? ranges("todo", "ai") : []);
-      editor.setDecorations(this.#differentInAi, editor === ai ? ranges("different", "ai") : []);
-      if (editor !== ai) editor.setDecorations(this.#cursorInAi, []);
+      editor.setDecorations(this.#todoInTheirs, editor === theirs ? ranges("todo", "theirs") : []);
+      editor.setDecorations(this.#differentInTheirs, editor === theirs ? ranges("different", "theirs") : []);
+      if (editor !== theirs) editor.setDecorations(this.#cursorInTheirs, []);
     }
   }
 
   #syncCursor(): void {
     const file = this.#file;
     const mine = this.#mineEditor();
-    const ai = this.#aiEditor();
-    if (!file || !mine || !ai) return;
-    const line = toAiLine(file.blocks, mine.selection.active.line);
+    const theirs = this.#theirsEditor();
+    if (!file || !mine || !theirs) return;
+    const line = toTheirsLine(file.blocks, mine.selection.active.line);
     const range = new vscode.Range(line, 0, line, 0);
-    ai.setDecorations(this.#cursorInAi, [range]);
-    // While I am reading the AI pane itself, leave its scroll position alone.
-    if (vscode.window.activeTextEditor !== ai) ai.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    theirs.setDecorations(this.#cursorInTheirs, [range]);
+    // While I am reading their pane itself, leave its scroll position alone.
+    if (vscode.window.activeTextEditor !== theirs) theirs.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
   }
 
   #watch(folder: string, onChange: (uri: vscode.Uri) => void, pattern = "**/*"): void {
@@ -490,7 +490,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   dispose(): void {
     this.stop();
-    for (const item of [this.#log, this.#treeChanged, this.#diagnostics, this.#status, this.#todoInAi, this.#todoInMine, this.#differentInAi, this.#hintInMine, this.#cursorInAi]) {
+    for (const item of [this.#log, this.#treeChanged, this.#diagnostics, this.#status, this.#todoInTheirs, this.#todoInMine, this.#differentInTheirs, this.#hintInMine, this.#cursorInTheirs]) {
       item.dispose();
     }
   }
@@ -501,7 +501,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     copilot,
     vscode.window.registerTreeDataProvider("codingCopilot.files", copilot),
-    vscode.commands.registerCommand("codingCopilot.pickBranch", () => copilot.pickBranch()),
+    vscode.commands.registerCommand("codingCopilot.pickWorktree", () => copilot.pickWorktree()),
     vscode.commands.registerCommand("codingCopilot.refresh", () => copilot.retry()),
     vscode.commands.registerCommand("codingCopilot.stop", () => copilot.stop()),
     vscode.commands.registerCommand("codingCopilot.openFile", (path: string) => copilot.openMine(path)),

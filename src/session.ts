@@ -8,8 +8,8 @@ export interface FileState {
   path: string;
   baseText: string;
   compare: (mine: string[]) => Block[];
-  ai: string[];
-  aiExists: boolean;
+  theirs: string[];
+  theirsExists: boolean;
   mine: string[];
   mineExists: boolean;
   blocks: Block[];
@@ -22,10 +22,10 @@ function sameLines(a: string[], b: string[]): boolean {
 /** A pending creation or deletion still needs attention even for empty files. */
 export function todoCount(file: FileState): number {
   const todo = file.blocks.filter((b) => b.kind === "todo").length;
-  return Math.max(todo, Number(file.mineExists !== file.aiExists));
+  return Math.max(todo, Number(file.mineExists !== file.theirsExists));
 }
 
-/** One AI worktree compared against my workspace. */
+/** Another worktree ("theirs") compared against my workspace ("mine"). */
 export class Session {
   files = new Map<string, FileState>();
   readonly root: string;
@@ -46,12 +46,12 @@ export class Session {
 
   async #load(base: string, { path, inBase }: Change) {
     const previous = this.#base === base && this.files.get(path);
-    const [ai, mine, baseText] = await Promise.all([
+    const [theirs, mine, baseText] = await Promise.all([
       readContent(join(this.worktree.path, path)),
       readContent(join(this.root, path)),
       previous ? previous.baseText : inBase ? readAtCommit(this.root, base, path) : "",
     ]);
-    return { path, ai, mine, baseText };
+    return { path, theirs, mine, baseText };
   }
 
   /** Publish only a complete snapshot of the selected branch. */
@@ -73,13 +73,13 @@ export class Session {
     if (!selected) return "switched";
 
     const files = new Map<string, FileState>();
-    for (const { path, ai, mine, baseText } of loaded) {
-      if (ai.kind === "unsupported" || mine.kind === "unsupported" || baseText.includes("\0")) continue;
-      const aiLines = splitLines(ai.kind === "text" ? ai.text : "");
+    for (const { path, theirs, mine, baseText } of loaded) {
+      if (theirs.kind === "unsupported" || mine.kind === "unsupported" || baseText.includes("\0")) continue;
+      const theirsLines = splitLines(theirs.kind === "text" ? theirs.text : "");
       const previous = this.files.get(path);
-      const compare = previous && previous.baseText === baseText && sameLines(previous.ai, aiLines)
+      const compare = previous && previous.baseText === baseText && sameLines(previous.theirs, theirsLines)
         ? previous.compare
-        : compareWith(splitLines(baseText), aiLines);
+        : compareWith(splitLines(baseText), theirsLines);
       // Read unsaved edits after all disk I/O so typing during a refresh wins.
       const mineLines = splitLines(openText(join(this.root, path)) ?? (mine.kind === "text" ? mine.text : ""));
       const unchanged = previous?.compare === compare && sameLines(previous.mine, mineLines);
@@ -87,8 +87,8 @@ export class Session {
         path,
         baseText,
         compare,
-        ai: aiLines,
-        aiExists: ai.kind === "text",
+        theirs: theirsLines,
+        theirsExists: theirs.kind === "text",
         mine: mineLines,
         mineExists: mine.kind === "text",
         blocks: unchanged ? previous.blocks : compare(mineLines),

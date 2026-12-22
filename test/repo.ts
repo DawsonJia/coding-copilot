@@ -15,15 +15,15 @@ export async function repo(t: TestContext) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "coding-copilot-")));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const mine = join(dir, "mine");
-  const ai = join(dir, "ai");
+  const theirs = join(dir, "theirs");
   git(dir, "init", "-q", "-b", "main", mine);
   await writeFile(join(mine, "file"), "base\n");
   await writeFile(join(mine, "empty"), "");
   git(mine, "add", ".");
   git(mine, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base", "--no-gpg-sign");
-  git(mine, "worktree", "add", "-q", "-b", "ai", ai);
+  git(mine, "worktree", "add", "-q", "-b", "theirs", theirs);
   const worktrees = await otherWorktrees(mine);
-  assert.deepEqual(worktrees, [{ path: ai, branch: "ai" }]);
+  assert.deepEqual(worktrees, [{ path: theirs, branch: "theirs" }]);
   const session = new Session(mine, worktrees[0]!);
-  return { mine, ai, session };
+  return { mine, theirs, session };
 }

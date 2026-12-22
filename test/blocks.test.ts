@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compareWith, splitLines, toAiLine } from "../src/blocks.ts";
+import { compareWith, splitLines, toTheirsLine } from "../src/blocks.ts";
 import { renderComparison } from "../src/judge.ts";
 
-const blocks = (base: string, mine: string, ai: string) =>
-  compareWith(splitLines(base), splitLines(ai))(splitLines(mine));
-const kinds = (base: string, mine: string, ai: string) =>
-  blocks(base, mine, ai).map((b) => b.kind).filter((k) => k !== "same");
+const blocks = (base: string, mine: string, theirs: string) =>
+  compareWith(splitLines(base), splitLines(theirs))(splitLines(mine));
+const kinds = (base: string, mine: string, theirs: string) =>
+  blocks(base, mine, theirs).map((b) => b.kind).filter((k) => k !== "same");
 
 test("identical files have nothing to do", () => {
   assert.deepEqual(kinds("a\nb", "a\nx\nb", "a\nx\nb"), []);
@@ -35,34 +35,34 @@ test("blank lines, trailing whitespace and CRLF are not differences", () => {
 
 test("blocks cover every line of both sides in order", () => {
   const mine = "a\nq\nc\nd\nz";
-  const ai = "n\na\nx\ny\nc\nz\nend";
+  const theirs = "n\na\nx\ny\nc\nz\nend";
   let m = 0;
-  let a = 0;
-  for (const block of blocks("a\nb\nc\nd\nz", mine, ai)) {
+  let t = 0;
+  for (const block of blocks("a\nb\nc\nd\nz", mine, theirs)) {
     assert.equal(block.mine.start, m);
-    assert.equal(block.ai.start, a);
+    assert.equal(block.theirs.start, t);
     m = block.mine.end;
-    a = block.ai.end;
+    t = block.theirs.end;
   }
-  assert.deepEqual([m, a], [5, 7]);
+  assert.deepEqual([m, t], [5, 7]);
 });
 
 test("cursor maps by content, not by line number", () => {
   const result = blocks("a\nb\nc", "a\nb\nc", "new1\nnew2\na\nb\nc");
-  assert.deepEqual([0, 1, 2].map((line) => toAiLine(result, line)), [2, 3, 4]);
-  assert.equal(toAiLine(blocks("a", "a\np\nq\nr", "a\nx"), 3), 1);
-  assert.equal(toAiLine(blocks("a", "a", ""), 0), 0);
+  assert.deepEqual([0, 1, 2].map((line) => toTheirsLine(result, line)), [2, 3, 4]);
+  assert.equal(toTheirsLine(blocks("a", "a\np\nq\nr", "a\nx"), 3), 1);
+  assert.equal(toTheirsLine(blocks("a", "a", ""), 0), 0);
 });
 
 test("comparison numbers hunks consecutively and keeps todo separate", () => {
   const mine = splitLines("a\ny\nb\nq\nc");
-  const ai = splitLines("a\nx\nb\np\nc\nd");
-  const result = compareWith(splitLines("a\nb\nc"), ai)(mine);
-  const text = renderComparison("f.ts", result, mine, ai);
+  const theirs = splitLines("a\nx\nb\np\nc\nd");
+  const result = compareWith(splitLines("a\nb\nc"), theirs)(mine);
+  const text = renderComparison("f.ts", result, mine, theirs);
   assert.ok(text.startsWith("File: f.ts\nHunks: 2, numbered 0 to 1\n"));
-  assert.ok(text.includes('<hunk id="0">\n<mine>\ny\n</mine>\n<ai>\nx\n</ai>\n</hunk>'));
-  assert.ok(text.includes('<hunk id="1">\n<mine>\nq\n</mine>\n<ai>\np\n</ai>\n</hunk>'));
-  assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<ai>\nd\n</ai>\n</not_written_yet>"));
+  assert.ok(text.includes('<hunk id="0">\n<mine>\ny\n</mine>\n<theirs>\nx\n</theirs>\n</hunk>'));
+  assert.ok(text.includes('<hunk id="1">\n<mine>\nq\n</mine>\n<theirs>\np\n</theirs>\n</hunk>'));
+  assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<theirs>\nd\n</theirs>\n</not_written_yet>"));
 });
 
 test("deleting a different base line is my edit, even if all surviving lines came from base", () => {
@@ -71,7 +71,7 @@ test("deleting a different base line is my edit, even if all surviving lines cam
   assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nc"), []);
 });
 
-test("old code I removed like the AI did, without typing the replacement yet, is todo", () => {
+test("old code I removed like they did, without typing the replacement yet, is todo", () => {
   assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nx\nc"), ["todo"]);
   assert.deepEqual(kinds("a\nb", "a", "a\nx"), ["todo"]);
   assert.deepEqual(kinds("b\nc", "c", "x\nc"), ["todo"]);
@@ -80,11 +80,11 @@ test("old code I removed like the AI did, without typing the replacement yet, is
 
 test("a renamed signature does not send an unwritten body for judgment", () => {
   const mine = splitLines("function add(left, right) {\n");
-  const ai = splitLines("function add(a, b) {\n  return a + b;\n}\n");
-  const result = compareWith(splitLines(""), ai)(mine);
-  const text = renderComparison("f.ts", result, mine, ai);
+  const theirs = splitLines("function add(a, b) {\n  return a + b;\n}\n");
+  const result = compareWith(splitLines(""), theirs)(mine);
+  const text = renderComparison("f.ts", result, mine, theirs);
   assert.deepEqual(result.map((b) => b.kind), ["different", "todo"]);
-  assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<ai>\n  return a + b;\n}"));
+  assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<theirs>\n  return a + b;\n}"));
 });
 
 test("a reordered line is compared once on each side, not counted as unwritten", () => {
@@ -93,8 +93,8 @@ test("a reordered line is compared once on each side, not counted as unwritten",
   assert.deepEqual(kinds("a\nb", "a\nb", "b\na"), ["todo", "todo"]);
 });
 
-test("cursor stays within the last AI line after an EOF deletion", () => {
-  assert.equal(toAiLine(blocks("a\nb", "a\nb", "a"), 1), 0);
+test("cursor stays within their last line after an EOF deletion", () => {
+  assert.equal(toTheirsLine(blocks("a\nb", "a\nb", "a"), 1), 0);
 });
 
 test("a complete single-line function is compared with its whole body", () => {
@@ -102,15 +102,15 @@ test("a complete single-line function is compared with its whole body", () => {
 });
 
 test("blank lines shift the cursor without becoming edits", () => {
-  assert.equal(toAiLine(blocks("", "a\n\nb\nc", "a\nb\nc"), 2), 1);
+  assert.equal(toTheirsLine(blocks("", "a\n\nb\nc", "a\nb\nc"), 2), 1);
 });
 
 test("repeated lines stay between their surrounding unique statements", () => {
   const mine = "a\n}\nb\n}\nc";
-  const ai = "x\n}\na\n}\nb\n}\nc";
-  const result = blocks(mine, mine, ai);
+  const theirs = "x\n}\na\n}\nb\n}\nc";
+  const result = blocks(mine, mine, theirs);
   assert.deepEqual(result.map((b) => b.kind), ["todo", "same"]);
-  assert.equal(toAiLine(result, 3), 5);
+  assert.equal(toTheirsLine(result, 3), 5);
   assert.deepEqual(kinds("a\nb", "b\na", "a\nb"), ["different", "different"]);
 });
 
@@ -118,7 +118,7 @@ test("large reverse ordering keeps full ranges and classifies untouched code as 
   const base = Array.from({ length: 4000 }, (_, i) => "value " + i);
   const result = compareWith(base, base.toReversed())(base);
   assert.equal(result.at(-1)?.mine.end, base.length);
-  assert.equal(result.at(-1)?.ai.end, base.length);
+  assert.equal(result.at(-1)?.theirs.end, base.length);
   assert.ok(result.some((b) => b.kind === "todo"));
   assert.ok(result.every((b) => b.kind !== "different"));
 });
