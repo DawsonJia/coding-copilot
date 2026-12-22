@@ -1,10 +1,10 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
 import { toAiLine, type Block } from "./blocks.ts";
-import { otherWorktrees, pathToRoot, type Worktree } from "./git.ts";
+import { headFile, otherWorktrees, pathToRoot, type Worktree } from "./git.ts";
 import { judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
-import { Session, type FileState } from "./session.ts";
+import { Session, todoCount, type FileState } from "./session.ts";
 
 const DIFF_DELAY_MS = 150;
 const REFRESH_DELAY_MS = 500;
@@ -25,6 +25,12 @@ function debounce(delay: number, run: () => void): { schedule(): void; cancel():
 function modelConfig(): ModelConfig {
   const settings = vscode.workspace.getConfiguration("codingCopilot.model");
   return { apiKey: settings.get("apiKey", ""), baseUrl: settings.get("baseUrl", ""), name: settings.get("name", "") };
+}
+
+function openText(path: string): string | undefined {
+  return vscode.workspace.textDocuments
+    .find(({ uri }) => (uri.scheme === "file" || uri.scheme === "untitled") && uri.fsPath === path)
+    ?.getText();
 }
 
 const lineDecoration = (background: string, ruler: string) =>
@@ -95,6 +101,9 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     this.stop();
     const session = new Session(root, worktree);
     this.#session = session;
+    const head = await headFile(worktree.path);
+    if (this.#session !== session) return;
+    this.#watch(dirname(head), () => this.#refreshSoon.schedule(), "HEAD");
     this.#watch(worktree.path, () => this.#refreshSoon.schedule());
     this.#watch(root, (uri) => {
       if (session.fileAt(uri)) this.#refreshSoon.schedule();
@@ -105,7 +114,23 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   async refresh(): Promise<void> {
     const session = this.#session;
-    if (!session || !(await session.refresh()) || session !== this.#session) return;
+    if (!session) return;
+    let result;
+    try {
+      result = await session.refresh(openText);
+    } catch (error) {
+      if (!(error instanceof Error && "cmd" in error)) throw error;
+      if (this.#session !== session) return;
+      this.#log.error(error);
+      void vscode.window.showWarningMessage(`Coding Copilot could not refresh. ${error.message}`);
+      return;
+    }
+    if (this.#session !== session || result === "superseded") return;
+    if (result === "switched") {
+      this.stop();
+      void vscode.window.showInformationMessage(`Stopped following ${session.worktree.branch}. The worktree switched branches.`);
+      return;
+    }
     if (this.#current && !session.files.has(this.#current)) this.#current = undefined;
     if (!this.#current) await this.activate(vscode.window.activeTextEditor);
     this.#changed();
@@ -132,7 +157,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   }
 
   async openMine(file: FileState): Promise<void> {
-    const uri = this.#session!.mineUri(file.path);
+    const uri = vscode.Uri.file(join(this.#session!.root, file.path));
     // An untitled document with a path gets created there on first save.
     const target = file.mineExists ? uri : uri.with({ scheme: "untitled" });
     // Clicking from the AI pane must not replace the AI pane.
@@ -153,7 +178,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
       const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#aiColumn);
       const viewColumn =
         paneIsOpen && this.#aiColumn !== editor.viewColumn ? this.#aiColumn! : vscode.ViewColumn.Beside;
-      const shown = await vscode.window.showTextDocument(this.#session!.aiUri(file.path), {
+      const shown = await vscode.window.showTextDocument(vscode.Uri.file(join(this.#session!.worktree.path, file.path)), {
         viewColumn,
         preserveFocus: true,
         preview: true,
@@ -193,7 +218,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
 
   getTreeItem(file: FileState): vscode.TreeItem {
     const { todo, different } = this.#remaining(file);
-    const item = new vscode.TreeItem(this.#session!.mineUri(file.path));
+    const item = new vscode.TreeItem(vscode.Uri.file(join(this.#session!.root, file.path)));
     item.id = file.path;
     item.iconPath = todo + different === 0 ? new vscode.ThemeIcon("check") : vscode.ThemeIcon.File;
     const folder = file.path.split("/").slice(0, -1).join("/");
@@ -222,7 +247,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   #aiEditor(): vscode.TextEditor | undefined {
     const file = this.#file;
     if (!file) return undefined;
-    const uri = this.#session!.aiUri(file.path).toString();
+    const uri = vscode.Uri.file(join(this.#session!.worktree.path, file.path)).toString();
     return vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === uri);
   }
 
@@ -234,7 +259,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   #remaining(file: FileState): { todo: number; different: number } {
     const verdicts = this.#verdicts.get(this.#compare(file));
     return {
-      todo: file.blocks.filter((b) => b.kind === "todo").length,
+      todo: todoCount(file),
       different: file.blocks.filter((b, id) => b.kind === "different" && !verdicts?.get(id)?.equivalent).length,
     };
   }
@@ -383,8 +408,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     if (vscode.window.activeTextEditor !== ai) ai.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
   }
 
-  #watch(folder: string, onChange: (uri: vscode.Uri) => void): void {
-    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(folder), "**/*"));
+  #watch(folder: string, onChange: (uri: vscode.Uri) => void, pattern = "**/*"): void {
+    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(folder), pattern));
     watcher.onDidCreate(onChange);
     watcher.onDidChange(onChange);
     watcher.onDidDelete(onChange);

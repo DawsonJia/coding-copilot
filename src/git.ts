@@ -32,8 +32,18 @@ export async function otherWorktrees(root: string): Promise<Worktree[]> {
   });
 }
 
-export async function mergeBase(root: string, branch: string): Promise<string> {
-  return (await git(root, "merge-base", "HEAD", branch)).trim();
+export async function headFile(worktree: string): Promise<string> {
+  return (await git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")).trimEnd();
+}
+
+export async function onSelectedBranch(worktree: Worktree): Promise<boolean> {
+  const branch = await git(worktree.path, "branch", "--show-current");
+  return branch.trimEnd() === worktree.branch;
+}
+
+export async function mergeBase(root: string, worktree: string): Promise<string> {
+  const mine = (await git(root, "rev-parse", "HEAD")).trim();
+  return (await git(worktree, "merge-base", "HEAD", mine)).trim();
 }
 
 export interface Change {
@@ -44,7 +54,7 @@ export interface Change {
 /** Everything that differs from `base` in the worktree, committed or not. */
 export async function changesSince(worktree: string, base: string): Promise<Change[]> {
   const [tracked, untracked] = await Promise.all([
-    git(worktree, "diff", "--name-status", "--no-renames", "-z", base),
+    git(worktree, "diff", "--name-status", "--no-renames", "--ignore-submodules=all", "-z", base),
     git(worktree, "ls-files", "--others", "--exclude-standard", "-z"),
   ]);
   const changes = new Map<string, Change>();
@@ -66,11 +76,17 @@ export type FileContent = { kind: "missing" } | { kind: "unsupported" } | { kind
 /** Only regular text files are supported; submodules, symlinks and binaries are not. */
 export async function readContent(path: string): Promise<FileContent> {
   try {
-    if (!(await lstat(path)).isFile()) return { kind: "unsupported" };
+    const stat = await lstat(path);
+    // A directory replacing a tracked file means the file was removed.
+    if (stat.isDirectory()) return { kind: "missing" };
+    if (!stat.isFile()) return { kind: "unsupported" };
     const text = await readFile(path, "utf8");
     return text.includes("\0") ? { kind: "unsupported" } : { kind: "text", text };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+    if (error instanceof Error && "code" in error &&
+        (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "EISDIR")) {
+      return { kind: "missing" };
+    }
     throw error;
   }
 }
