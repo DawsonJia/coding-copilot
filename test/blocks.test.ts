@@ -54,13 +54,14 @@ test("cursor maps by content, not by line number", () => {
   assert.equal(toAiLine(blocks("a", "a", ""), 0), 0);
 });
 
-test("comparison marks hunks by block index and keeps todo separate", () => {
-  const mine = splitLines("a\ny\nb\nc");
-  const ai = splitLines("a\nx\nb\nc\nd");
+test("comparison numbers hunks consecutively and keeps todo separate", () => {
+  const mine = splitLines("a\ny\nb\nq\nc");
+  const ai = splitLines("a\nx\nb\np\nc\nd");
   const result = compareWith(splitLines("a\nb\nc"), ai)(mine);
   const text = renderComparison("f.ts", result, mine, ai);
-  const id = result.findIndex((b) => b.kind === "different");
-  assert.ok(text.includes(`<hunk id="${id}">\n<mine>\ny\n</mine>\n<ai>\nx\n</ai>\n</hunk>`));
+  assert.ok(text.startsWith("File: f.ts\nHunks: 2, numbered 0 to 1\n"));
+  assert.ok(text.includes('<hunk id="0">\n<mine>\ny\n</mine>\n<ai>\nx\n</ai>\n</hunk>'));
+  assert.ok(text.includes('<hunk id="1">\n<mine>\nq\n</mine>\n<ai>\np\n</ai>\n</hunk>'));
   assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<ai>\nd\n</ai>\n</not_written_yet>"));
 });
 
@@ -68,8 +69,12 @@ test("deleting a different base line is my edit, even if all surviving lines cam
   assert.deepEqual(kinds("check()\nlog()", "log()", "check()"), ["different"]);
   assert.deepEqual(kinds("a\nb\nc\nd", "a\nc\nd", "a\nb\nd"), ["different"]);
   assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nc"), []);
-  assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nx\nc"), ["different"]);
-  assert.deepEqual(kinds("a\nb", "a", "a\nx"), ["different"]);
+});
+
+test("old code I removed like the AI did, without typing the replacement yet, is todo", () => {
+  assert.deepEqual(kinds("a\nb\nc", "a\nc", "a\nx\nc"), ["todo"]);
+  assert.deepEqual(kinds("a\nb", "a", "a\nx"), ["todo"]);
+  assert.deepEqual(kinds("b\nc", "c", "x\nc"), ["todo"]);
   assert.deepEqual(kinds("a\n\nc", "a\nc", "a\nx\nc"), ["todo"]);
 });
 

@@ -1,4 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
+import Anthropic, { type Middleware } from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import type { Block } from "./blocks.ts";
@@ -10,7 +10,7 @@ export interface ModelConfig {
   name: string;
 }
 
-export const COMPARISON_TIMEOUT_MS = 20_000;
+const MAX_RETRY_WAIT_S = 10;
 
 const SYSTEM = `A developer is rewriting an AI's code by hand to learn it. You receive one file in which both versions are merged:
 - Plain lines are identical in both versions.
@@ -32,14 +32,17 @@ const Verdicts = z.object({
 });
 const format = zodOutputFormat(Verdicts);
 
-/** Only messages constructed here are safe to display. Provider errors may echo credentials. */
+/** A failure whose message is written for the user. */
 export class ComparisonError extends Anthropic.AnthropicError {}
 
-export function failureMessage(error: unknown): string {
+/** What the user should read about a failure. Provider messages may echo the key, so it is removed. */
+export function failureMessage(error: unknown, apiKey: string): string {
   if (error instanceof ComparisonError) return error.message;
-  if (error instanceof Anthropic.APIConnectionTimeoutError) return "请求超时, 请点 Refresh 重试";
   if (error instanceof Anthropic.APIConnectionError) return "无法连接模型服务, 请检查网络和服务地址";
-  if (error instanceof Anthropic.APIError) return `模型服务返回 HTTP ${error.status}`;
+  if (error instanceof Anthropic.APIError) {
+    const reason = error.apiMessage ? `: ${error.apiMessage.replaceAll(apiKey, "***")}` : "";
+    return `模型服务返回 HTTP ${error.status}${reason}`;
+  }
   if (error instanceof SyntaxError) return "模型服务返回了无效的 JSON";
   if (error instanceof Anthropic.AnthropicError) return "模型未返回符合约定的 JSON 判定";
   throw error;
@@ -50,9 +53,13 @@ export interface Verdict {
   difference: string;
 }
 
-/** Renders both versions as one document. Hunk ids are indexes into `blocks`. */
+/**
+ * Renders both versions as one document. Hunks are numbered consecutively and
+ * their total is stated: models lose track of ids that have gaps.
+ */
 export function renderComparison(path: string, blocks: Block[], mine: string[], ai: string[]): string {
-  const body = blocks.flatMap((block, id) => {
+  let hunks = 0;
+  const body = blocks.flatMap((block) => {
     const mineLines = mine.slice(block.mine.start, block.mine.end);
     const aiLines = ai.slice(block.ai.start, block.ai.end);
     switch (block.kind) {
@@ -61,22 +68,42 @@ export function renderComparison(path: string, blocks: Block[], mine: string[], 
       case "todo":
         return ["<not_written_yet>", "<current>", ...mineLines, "</current>", "<ai>", ...aiLines, "</ai>", "</not_written_yet>"];
       case "different":
-        return [`<hunk id="${id}">`, "<mine>", ...mineLines, "</mine>", "<ai>", ...aiLines, "</ai>", "</hunk>"];
+        return [`<hunk id="${hunks++}">`, "<mine>", ...mineLines, "</mine>", "<ai>", ...aiLines, "</ai>", "</hunk>"];
     }
   });
-  return [`File: ${path}`, "", ...body].join("\n");
+  return [`File: ${path}`, `Hunks: ${hunks}, numbered 0 to ${hunks - 1}`, "", ...body].join("\n");
 }
 
-/** Returns one verdict per id. */
+/** Short outages are retried by the SDK. A long wait is reported instead of being spent as a silent timeout. */
+const rejectLongWait: Middleware = async (request, next) => {
+  const response = await next(request);
+  const seconds = Number(response.headers.get("retry-after"));
+  if (!response.ok && seconds > MAX_RETRY_WAIT_S) {
+    throw new ComparisonError(`模型服务要求稍后再试 (HTTP ${response.status}), 请 ${seconds} 秒后点 Refresh`);
+  }
+  return response;
+};
+
+/**
+ * Returns verdicts keyed by block index, where `ids[n]` is the block of hunk n.
+ * The model may skip some, the others are still valid. The caller owns the deadline.
+ */
 export async function judge(
   config: ModelConfig,
   comparison: string,
   ids: number[],
   signal: AbortSignal,
 ): Promise<Map<number, Verdict>> {
-  // authToken: null keeps an unrelated ANTHROPIC_AUTH_TOKEN from being sent to this provider.
   if (!URL.canParse(config.baseUrl)) throw new ComparisonError("模型服务地址无效, 请检查 baseUrl");
-  const client = new Anthropic({ apiKey: config.apiKey, baseURL: config.baseUrl, authToken: null, logLevel: "off" });
+  if (!/^[\x21-\x7e]+$/.test(config.apiKey)) throw new ComparisonError("API key 含有空格, 换行或非 ASCII 字符, 请检查设置");
+  const client = new Anthropic({
+    apiKey: config.apiKey,
+    baseURL: config.baseUrl,
+    authToken: null, // Keeps an unrelated ANTHROPIC_AUTH_TOKEN from being sent to this provider.
+    logLevel: "off",
+    maxRetries: 2,
+    middleware: [rejectLongWait],
+  });
   const { data, response } = await client.messages.create(
     {
       model: config.name,
@@ -85,26 +112,25 @@ export async function judge(
       messages: [{ role: "user", content: comparison }],
       output_config: { effort: "low", format },
     },
-    { signal, timeout: COMPARISON_TIMEOUT_MS, maxRetries: 0 },
+    { signal },
   ).withResponse();
   // The SDK's automatic parser assumes message.content is an array, even on a proxy's HTTP 200 error page.
   if (!Array.isArray(data?.content)) {
     throw new ComparisonError(`HTTP ${response.status} 响应缺少 Messages API 的 content 数组, 请检查 baseUrl`);
   }
-  if (data.stop_reason !== "end_turn") throw new ComparisonError("模型没有完成本次回答");
+  if (data.stop_reason !== "end_turn") throw new ComparisonError(`模型没有完成本次回答 (${data.stop_reason})`);
   const text = data.content.find((block) => block?.type === "text")?.text;
   if (typeof text !== "string") throw new ComparisonError("模型响应缺少文本判定");
-  const missing = new Set(ids);
   const verdicts = new Map<number, Verdict>();
   for (const { id, equivalent, difference } of format.parse(text).verdicts) {
-    if (!missing.delete(id)) {
+    const block = ids[id];
+    if (block === undefined || verdicts.has(block)) {
       throw new ComparisonError(`判定编号 ${id} 重复或不在请求中`);
     }
     if (equivalent ? difference !== "" : !difference.trim()) {
       throw new ComparisonError(`判定 ${id} 的结论与说明矛盾`);
     }
-    verdicts.set(id, { equivalent, difference: difference.trim() });
+    verdicts.set(block, { equivalent, difference: difference.trim() });
   }
-  if (missing.size) throw new ComparisonError(`缺少编号 ${[...missing].join(", ")} 的判定`);
   return verdicts;
 }

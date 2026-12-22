@@ -2,14 +2,14 @@ import { dirname, join } from "node:path";
 import * as vscode from "vscode";
 import { toAiLine, type Block } from "./blocks.ts";
 import { headFile, otherWorktrees, pathToRoot, type Worktree } from "./git.ts";
-import {
-  COMPARISON_TIMEOUT_MS, ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict,
-} from "./judge.ts";
+import { ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
 import { Session, todoCount, type FileState } from "./session.ts";
 
 const DIFF_DELAY_MS = 150;
 const REFRESH_DELAY_MS = 500;
 const JUDGE_DELAY_MS = 1500;
+// Up to 0.35s per hunk with Haiku 5.5, so this covers a file with some 170 of them.
+const COMPARISON_TIMEOUT_MS = 60_000;
 
 // TODO(security): the API key is stored as plain text in the user's settings.json, move it to SecretStorage.
 function modelConfig(): ModelConfig {
@@ -137,10 +137,14 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
     this.#changed();
   }
 
-  /** Unlike a refresh caused by file events, this also retries a failed comparison. */
+  /** Unlike a refresh caused by file events, this also retries a failed or incomplete comparison. */
   async retry(): Promise<void> {
     const file = this.#file;
-    if (file && this.#outcomes.get(file.blocks)?.error) this.#outcomes.delete(file.blocks);
+    if (file) {
+      const verdicts = this.#outcomes.get(file.blocks)?.verdicts;
+      const incomplete = file.blocks.some((b, id) => b.kind === "different" && !verdicts?.has(id));
+      if (incomplete) this.#outcomes.delete(file.blocks);
+    }
     this.#cancelRun();
     this.#render();
     await this.refresh();
@@ -339,6 +343,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
   async #judge(file: FileState, run: Run): Promise<void> {
     run.started = Date.now();
     const { signal } = run.abort;
+    const config = modelConfig();
     let outcome: Outcome | undefined;
     try {
       const ids = run.blocks.flatMap((b, id) => (b.kind === "different" ? [id] : []));
@@ -351,11 +356,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
       run.timer = setTimeout(() => {
         run.abort.abort(new ComparisonError(`比对超时 (${COMPARISON_TIMEOUT_MS / 1000}s), 请点 Refresh 重试`));
       }, COMPARISON_TIMEOUT_MS);
-      const verdicts = await Promise.race([interrupted, judge(modelConfig(), comparison, ids, signal)]);
+      const verdicts = await Promise.race([interrupted, judge(config, comparison, ids, signal)]);
       outcome = { verdicts };
     } catch (error) {
       if (signal.aborted && error === signal.reason && this.#run !== run) return;
-      outcome = { error: failureMessage(error) };
+      outcome = { error: failureMessage(error, config.apiKey) };
     } finally {
       clearTimeout(run.timer);
       if (this.#run === run) {
@@ -365,7 +370,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
         this.#outcomes.set(run.blocks, result);
         const ms = Date.now() - run.started;
         if (result.error) this.#log.error(`${run.path}: failed after ${ms}ms. ${result.error}`);
-        else this.#log.info(`${run.path}: done in ${ms}ms`);
+        else this.#log.info(`${run.path}: done in ${ms}ms, ${result.verdicts!.size} verdicts`);
         this.#render();
       }
     }
@@ -431,6 +436,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.Disposable {
       if (verdict) return { text: `✗ ${verdict.difference}`, color: "editorWarning.foreground" };
       if (!modelConfig().apiKey) return { text: "未设置 API key, 无法比对", color: "editorWarning.foreground" };
       if (outcome?.error) return { text: `比对失败: ${outcome.error}`, color: "editorError.foreground" };
+      if (outcome) return { text: "模型漏判了这一处, 请点 Refresh 重试", color: "editorWarning.foreground" };
       return { text: "比对中...", color: "editorCodeLens.foreground" };
     };
     return file.blocks.flatMap((block, id) => {
