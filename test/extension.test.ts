@@ -381,7 +381,7 @@ test("applying every place makes my file identical to theirs, and hands the focu
   handlers.change({ document: a.document, contentChanges: [{}] });
   t.mock.timers.tick(150);
   assert.equal(lenses()[0]?.command.title, "应用 (替换你这侧 2 行)");
-  assert.equal(handlers.tree.getChildren().find((f) => f.path === "file")!.blocks, blocks, "whitespace does not restart the comparison");
+  assert.equal(handlers.tree.getChildren().find((f) => f.path === "file")!.blocks, blocks, "whitespace does not change the diff");
 });
 
 test("reftable notifications follow checkout and deletion without manual refresh", { timeout: 5000 }, async (t) => {
