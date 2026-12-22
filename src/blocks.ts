@@ -111,11 +111,13 @@ export function compareWith(base: string[], theirs: string[]): (mine: string[]) 
       if (m === mineEnd && t === theirsEnd) return;
       let written = false;
       let mineCount = 0;
+      let mineReached = m;
       let lastLine = "";
       for (let i = m; i < mineEnd; i++) {
         if (!mine[i]) continue;
         lastLine = mine[i]!;
         mineCount++;
+        mineReached = i + 1;
         if (mineBase[i] === -1) written = true;
       }
       let theirsCount = 0;
@@ -138,9 +140,10 @@ export function compareWith(base: string[], theirs: string[]): (mine: string[]) 
 
       // At the open end of a rewrite there is no following anchor. Compare
       // through the lines reached so far, keeping their untouched additions apart.
+      // My trailing blank lines are where those additions go.
       const atEnd = lastLine.endsWith(lastTheirsLine.trimStart());
       if (reached > t && mineEnd === mine.length && !atEnd && theirs.slice(reached, theirsEnd).some(Boolean)) {
-        emit("different", mineEnd, reached);
+        emit("different", mineReached, reached);
         emit("todo", mineEnd, theirsEnd);
       } else {
         emit("different", mineEnd, theirsEnd);

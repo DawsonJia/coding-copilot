@@ -83,8 +83,11 @@ test("a renamed signature does not send an unwritten body for judgment", () => {
   const theirs = splitLines("function add(a, b) {\n  return a + b;\n}\n");
   const result = compareWith(splitLines(""), theirs)(mine);
   const text = renderComparison("f.ts", result, mine, theirs);
-  assert.deepEqual(result.map((b) => b.kind), ["different", "todo"]);
-  assert.ok(text.includes("<not_written_yet>\n<current>\n</current>\n<theirs>\n  return a + b;\n}"));
+  assert.deepEqual(result, [
+    { kind: "different", mine: { start: 0, end: 1 }, theirs: { start: 0, end: 1 } },
+    { kind: "todo", mine: { start: 1, end: 2 }, theirs: { start: 1, end: 4 } },
+  ]);
+  assert.ok(text.includes("<not_written_yet>\n<current>\n\n</current>\n<theirs>\n  return a + b;\n}"));
 });
 
 test("a reordered line is compared once on each side, not counted as unwritten", () => {
