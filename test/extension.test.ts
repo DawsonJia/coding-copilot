@@ -334,6 +334,7 @@ test("applying every place makes my file identical to theirs, and hands the focu
     ["", "a\n\nb  \n", [["应用", 0, "a\n\nb  \n"]]],
     ["x\n\n\ny\nend", "z\nend", [["应用 (替换你这侧 4 行)", 0, "z\nend"]]],
     ["x\n\n\ny\n", "z\n", [["应用 (替换你这侧 4 行)", 0, "z\n"]]],
+    ["x\n ", "z\n", [["应用 (替换你这侧 2 行)", 0, "z\n"]]],
     ["f(x)", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)"], ["应用", 1, "f(x)\nbody\n}\n"]]],
     ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)\n"], ["应用", 1, "f(x)\nbody\n}\n"]]],
     ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换你这侧 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
@@ -364,13 +365,23 @@ test("applying every place makes my file identical to theirs, and hands the focu
 
   await start("base\n", "base\nx = 2\n");
   const [unsynced] = lenses();
-  right.document.text = "base\nx = 3\n";
-  await click(unsynced!);
-  assert.equal(a.document.text, "base\n");
-  assert.deepEqual(lenses(), [], "no button while their pane shows something that was not compared");
+  for (const unsaved of ["base\nx = 3\n", "base\nx = 2  \n"]) {
+    right.document.text = unsaved;
+    await click(unsynced!);
+    assert.equal(a.document.text, "base\n");
+    assert.deepEqual(lenses(), [], "no button while their pane shows something that was not compared");
+  }
   right.document.text = "base\nx = 2\n";
   assert.equal(lenses().length, 1);
   assert.deepEqual(handlers.lenses.provideCodeLenses(a.document), []);
+
+  await start("x\n", "z\n");
+  const { blocks } = handlers.tree.getChildren().find((f) => f.path === "file")!;
+  a.document.text = "x\n ";
+  handlers.change({ document: a.document, contentChanges: [{}] });
+  t.mock.timers.tick(150);
+  assert.equal(lenses()[0]?.command.title, "应用 (替换你这侧 2 行)");
+  assert.equal(handlers.tree.getChildren().find((f) => f.path === "file")!.blocks, blocks, "whitespace does not restart the comparison");
 });
 
 test("reftable notifications follow checkout and deletion without manual refresh", { timeout: 5000 }, async (t) => {

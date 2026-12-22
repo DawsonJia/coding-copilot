@@ -1,9 +1,9 @@
 import { join } from "node:path";
 import * as vscode from "vscode";
-import { splitLines, toTheirsLine, type Block } from "./blocks.ts";
+import { toTheirsLine, type Block } from "./blocks.ts";
 import { gitDir, listBranches, pathToRoot } from "./git.ts";
 import { ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
-import { sameLines, Session, todoCount, type FileState } from "./session.ts";
+import { Session, todoCount, type FileState } from "./session.ts";
 
 const DIFF_DELAY_MS = 150;
 const REFRESH_DELAY_MS = 500;
@@ -31,8 +31,8 @@ function openText(path: string): string | undefined {
 
 /** The lines their pane shows, unless they are not the compared ones: it has unsaved edits, or a refresh is still due. */
 function comparedLines(document: vscode.TextDocument, file: FileState): string[] | undefined {
-  const text = document.getText();
-  return sameLines(splitLines(text), file.theirs) ? text.split(/\r?\n/) : undefined;
+  const [shown, compared] = [document.getText(), file.theirsText].map((text) => text.replaceAll("\r\n", "\n"));
+  return shown === compared ? shown!.split("\n") : undefined;
 }
 
 const lineDecoration = (background: string, ruler: string) =>
@@ -346,7 +346,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       const mine = file.mine.slice(block.mine.start, block.mine.end);
       const isDeletion = !file.theirs.slice(block.theirs.start, block.theirs.end).some(Boolean);
       // What follows the final line break of my file is not a line, although it is shown as one.
-      const replaced = mine.length - Number(block.mine.end === file.mine.length && mine.at(-1) === "");
+      const replaced = mine.length - Number(block.mine.end === file.mine.length && file.mineText.endsWith("\n"));
       const title = mine.some(Boolean) ? `应用 (${isDeletion ? "删除" : "替换"}你这侧 ${replaced} 行)` : "应用";
       // A deletion at the end of the file has no line of its own.
       const line = Math.min(block.theirs.start, file.theirs.length - 1);
