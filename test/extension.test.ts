@@ -193,10 +193,12 @@ test("their pane follows a branch from its worktree to its commits until it is d
 
   await handlers.commands.get("codingCopilot.pickBranch")!();
   assert.deepEqual(panes(), [`file:${join(theirs, "file")}`]);
+  assert.equal(shown.mock.calls[0]!.arguments[1].preserveFocus, true);
   window.activeTextEditor = window.visibleTextEditors[1]!;
   git(mine, "worktree", "remove", "--force", theirs);
   await handlers.commands.get("codingCopilot.refresh")!();
   assert.deepEqual(panes().slice(1), ["coding-copilot:/theirs/file"]);
+  assert.equal(shown.mock.calls[1]!.arguments[1].preserveFocus, false);
   assert.equal(window.activeTextEditor.viewColumn, 2);
   assert.equal(window.activeTextEditor.document.text, "committed  \n");
   assert.equal(window.visibleTextEditors.length, 2);

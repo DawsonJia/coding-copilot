@@ -233,7 +233,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
         paneIsOpen && this.#theirsColumn !== editor.viewColumn ? this.#theirsColumn! : vscode.ViewColumn.Beside;
       const shown = await vscode.window.showTextDocument(this.#theirsUri(session, file.path), {
         viewColumn,
-        preserveFocus: true,
+        // Replacing the focused preview can temporarily leave its column empty.
+        preserveFocus: vscode.window.activeTextEditor?.viewColumn !== viewColumn,
         preview: true,
       });
       if (this.#session !== session || this.#current !== file.path) return;
