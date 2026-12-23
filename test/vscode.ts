@@ -32,10 +32,14 @@ export class Range {
       : [{ line: args[0], character: args[1] }, { line: args[2], character: args[3] }];
   }
 }
-export class CodeLens {
-  range: Range;
-  command: { title: string; command: string; arguments: unknown[] };
-  constructor(range: Range, command: CodeLens["command"]) { this.range = range; this.command = command; }
+export class MarkdownString {
+  value: string;
+  isTrusted?: { enabledCommands: string[] };
+  constructor(value: string) { this.value = value; }
+}
+export class Hover {
+  contents: MarkdownString[];
+  constructor(link: MarkdownString) { this.contents = [link]; }
 }
 export class TabInputText {
   uri: Uri;
@@ -109,14 +113,14 @@ export const handlers = {
   change: (_event: { document: Editor["document"]; contentChanges: object[] }) => {},
   tree: { getChildren: (): FileState[] => [] },
   committed: { provideTextDocumentContent: (_uri: Uri): string | undefined => undefined },
-  lenses: { provideCodeLenses: (_document: Editor["document"]): CodeLens[] => [] },
+  hover: { provideHover: (_document: Editor["document"], _position: Position): Hover | undefined => undefined },
 };
 export const commands = {
   registerCommand(id: string, action: (...args: unknown[]) => Promise<void>) { handlers.commands.set(id, action); },
 };
 export const languages = {
   createDiagnosticCollection: () => ({ ...disposable, clear: noop, set: noop }),
-  registerCodeLensProvider(_selector: object, provider: typeof handlers.lenses) { handlers.lenses = provider; },
+  registerHoverProvider(_selector: object, provider: typeof handlers.hover) { handlers.hover = provider; },
 };
 export const window = {
   activeTextEditor: undefined as Editor | undefined,

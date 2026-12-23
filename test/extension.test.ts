@@ -355,10 +355,22 @@ test("applying every place makes my file identical to theirs, and hands the focu
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await handlers.commands.get("codingCopilot.pickBranch")!();
   const right = window.visibleTextEditors[1]!;
-  const lenses = () => handlers.lenses.provideCodeLenses(right.document);
-  const click = async ({ command }: ReturnType<typeof lenses>[number]) => {
+  const hover = (line: number, doc = right.document) => handlers.hover.provideHover(doc, { line, character: 0 })?.contents[0];
+  // Walk the document as a reader would. Each line in a block offers the same link.
+  const links = () => {
+    const found = new Map<string, { line: number; title: string; args: number[] }>();
+    for (let line = 0; line < right.document.lineCount; line++) {
+      const link = hover(line);
+      if (!link || found.has(link.value)) continue;
+      assert.deepEqual(link.isTrusted, { enabledCommands: ["codingCopilot.applyBlock"] });
+      const [, title, args] = /^\[(.+)\]\(command:codingCopilot\.applyBlock\?(.+)\)$/.exec(link.value)!;
+      found.set(link.value, { line, title: title!, args: JSON.parse(decodeURIComponent(args!)) });
+    }
+    return [...found.values()];
+  };
+  const click = async ({ args }: ReturnType<typeof links>[number]) => {
     window.activeTextEditor = right;
-    await handlers.commands.get(command.command)!(...command.arguments);
+    await handlers.commands.get("codingCopilot.applyBlock")!(...args);
   };
   const start = async (from: string, to: string) => {
     a.document.text = from;
@@ -368,7 +380,7 @@ test("applying every place makes my file identical to theirs, and hands the focu
     await handlers.commands.get("codingCopilot.refresh")!();
   };
 
-  // My file, theirs, and for each button its title, its line and my file after clicking it alone.
+  // My file, theirs, and for each link its title, first line and my file after clicking it alone.
   const cases: [string, string, [string, number, string][]][] = [
     ["base\n", "// why  \nbase\nnew\n", [["应用", 0, "// why  \nbase\n"], ["应用", 2, "base\nnew\n"]]],
     ["base", "base\nnew", [["应用", 1, "base\nnew"]]],
@@ -383,47 +395,58 @@ test("applying every place makes my file identical to theirs, and hands the focu
     ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换你这侧 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
     ["b\na\n", "a\nb\n", [["应用", 0, "a\nb\na\n"], ["应用 (删除你这侧 1 行)", 2, "b\n"]]],
   ];
-  for (const [from, to, buttons] of cases) {
-    for (const [i, [, , result]] of buttons.entries()) {
+  for (const [from, to, expected] of cases) {
+    for (const [i, [, , result]] of expected.entries()) {
       await start(from, to);
-      assert.deepEqual(lenses().map(({ command, range }) => [command.title, range.start.line]), buttons.map(([title, line]) => [title, line]));
-      await click(lenses()[i]!);
+      const actions = links();
+      assert.deepEqual(actions.map(({ title, line }) => [title, line]), expected.map(([title, line]) => [title, line]));
+      await click(actions[i]!);
       assert.equal(a.document.text, result);
       assert.equal(window.activeTextEditor, a);
     }
-    while (lenses().length) await click(lenses()[0]!);
+    while (links().length) await click(links()[0]!);
     assert.equal(a.document.text, to);
   }
 
   await start("base\nend\n", "base\nx\ny\nend\n");
-  await click(lenses()[0]!);
+  assert.equal(hover(0), undefined);
+  assert.equal(hover(3), undefined);
+  assert.equal(hover(1)?.value, hover(2)?.value);
+  await click(links()[0]!);
   assert.deepEqual(a.selection.active, { line: 2, character: 1 });
 
   await start("base\nend\n", "base\nx\nend\n");
-  const [outdated] = lenses();
+  const [outdated] = links();
   a.document.text = "typed\nbase\nend\n";
   handlers.change({ document: a.document, contentChanges: [{}] });
+  assert.equal(hover(1), undefined);
   await click(outdated!);
   assert.equal(a.document.text, "typed\nbase\nend\n");
 
   await start("base\n", "base\nx = 2\n");
-  const [unsynced] = lenses();
+  const [unsynced] = links();
   for (const unsaved of ["base\nx = 3\n", "base\nx = 2  \n"]) {
     right.document.text = unsaved;
     await click(unsynced!);
     assert.equal(a.document.text, "base\n");
-    assert.deepEqual(lenses(), [], "no button while their pane shows something that was not compared");
+    assert.deepEqual(links(), [], "no link while their pane shows something that was not compared");
   }
   right.document.text = "base\nx = 2\n";
-  assert.equal(lenses().length, 1);
-  assert.deepEqual(handlers.lenses.provideCodeLenses(a.document), []);
+  assert.equal(links().length, 1);
+  assert.equal(hover(1, a.document), undefined);
+  await start("base\n", "base\nx = 3\n");
+  await click(unsynced!);
+  assert.equal(a.document.text, "base\n", "a stale link cannot apply a new block at the same index");
 
   await start("x\n", "z\n");
+  const [oneLine] = links();
   const { blocks } = handlers.tree.getChildren().find((f) => f.path === "file")!;
   a.document.text = "x\n ";
   handlers.change({ document: a.document, contentChanges: [{}] });
   t.mock.timers.tick(150);
-  assert.equal(lenses()[0]?.command.title, "应用 (替换你这侧 2 行)");
+  assert.equal(links()[0]?.title, "应用 (替换你这侧 2 行)");
+  await click(oneLine!);
+  assert.equal(a.document.text, "x\n ", "the link described a different number of lines");
   assert.equal(handlers.tree.getChildren().find((f) => f.path === "file")!.blocks, blocks, "whitespace does not change the diff");
 });
 
