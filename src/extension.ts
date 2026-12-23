@@ -36,13 +36,11 @@ function showsComparison(file: FileState, mine: vscode.TextDocument | undefined,
 }
 
 function applyTitle(file: FileState, { mine: { start, end } }: Block, deletion: boolean): string {
+  if (!file.mine.slice(start, end).some(Boolean)) return "应用";
   // The empty line after a final newline does not count as a replaced line.
   const count = end - start - Number(end === file.mine.length && file.mineText.endsWith("\n"));
-  if (deletion) {
-    const lines = count === 1 ? `第 ${start + 1} 行` : `第 ${start + 1}-${start + count} 行, 共 ${count} 行`;
-    return `应用 (删除编辑区${lines})`;
-  }
-  return file.mine.slice(start, end).some(Boolean) ? `应用 (替换你这侧 ${count} 行)` : "应用";
+  const lines = count === 1 ? `第 ${start + 1} 行` : `第 ${start + 1}-${start + count} 行, 共 ${count} 行`;
+  return `应用 (${deletion ? "删除" : "替换"}编辑区${lines})`;
 }
 
 const lineDecoration = (background: string, ruler: string) =>

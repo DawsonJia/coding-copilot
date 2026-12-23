@@ -547,15 +547,16 @@ test("applying every place makes my file identical to theirs, and hands the focu
     ["base\nmine", "base", [["应用 (删除编辑区第 2 行)", 0, "base"]]],
     ["base\nmine\nend", "base\nend", [["应用 (删除编辑区第 2 行)", 1, "base\nend"]]],
     ["old\n", "", [["应用 (删除编辑区第 1 行)", 0, ""]]],
+    ["head\nold\nend", "head\nnew\nend", [["应用 (替换编辑区第 2 行)", 1, "head\nnew\nend"]]],
     ["x\nlast\ny", "last", [["应用 (删除编辑区第 1 行)", 0, "last\ny"], ["应用 (删除编辑区第 3 行)", 0, "x\nlast"]]],
     ["x\nlast\ny\n", "last\n", [["应用 (删除编辑区第 1 行)", 0, "last\ny\n"], ["应用 (删除编辑区第 3 行)", 0, "x\nlast\n"]]],
     ["", "a\n\nb  \n", [["应用", 0, "a\n\nb  \n"]]],
-    ["x\n\n\ny\nend", "z\nend", [["应用 (替换你这侧 4 行)", 0, "z\nend"]]],
-    ["x\n\n\ny\n", "z\n", [["应用 (替换你这侧 4 行)", 0, "z\n"]]],
-    ["x\n ", "z\n", [["应用 (替换你这侧 2 行)", 0, "z\n"]]],
-    ["f(x)", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)"], ["应用", 1, "f(x)\nbody\n}\n"]]],
-    ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)\n"], ["应用", 1, "f(x)\nbody\n}\n"]]],
-    ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换你这侧 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
+    ["x\n\n\ny\nend", "z\nend", [["应用 (替换编辑区第 1-4 行, 共 4 行)", 0, "z\nend"]]],
+    ["x\n\n\ny\n", "z\n", [["应用 (替换编辑区第 1-4 行, 共 4 行)", 0, "z\n"]]],
+    ["x\n ", "z\n", [["应用 (替换编辑区第 1-2 行, 共 2 行)", 0, "z\n"]]],
+    ["f(x)", "f(y)\nbody\n}\n", [["应用 (替换编辑区第 1 行)", 0, "f(y)"], ["应用", 1, "f(x)\nbody\n}\n"]]],
+    ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换编辑区第 1 行)", 0, "f(y)\n"], ["应用", 1, "f(x)\nbody\n}\n"]]],
+    ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换编辑区第 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
     ["b\na\n", "a\nb\n", [["应用", 0, "a\nb\na\n"], ["应用 (删除编辑区第 2 行)", 1, "b\n"]]],
   ];
   for (const [from, to, expected] of cases) {
@@ -607,7 +608,7 @@ test("applying every place makes my file identical to theirs, and hands the focu
   a.document.text = "x\n ";
   handlers.change({ document: a.document, contentChanges: [{}] });
   t.mock.timers.tick(150);
-  assert.equal(links()[0]?.title, "应用 (替换你这侧 2 行)");
+  assert.equal(links()[0]?.title, "应用 (替换编辑区第 1-2 行, 共 2 行)");
   await click(oneLine!);
   assert.equal(a.document.text, "x\n ", "the link described a different number of lines");
   assert.equal(handlers.tree.getChildren().find((f) => f.path === "file")!.blocks, blocks, "whitespace does not change the diff");
