@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ExtensionContext } from "vscode";
 import { commit, git, repo } from "./repo.ts";
-import { changedOnDisk, editor, handlers, Uri, window, workspace } from "./vscode.ts";
+import { changedOnDisk, editor, handlers, TextEditorSelectionChangeKind, Uri, window, workspace } from "./vscode.ts";
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -142,6 +142,7 @@ test("deadline, manual retry, late response and malformed success all settle the
   assert.deepEqual(a.hints(), ["✓ 逻辑一致"]);
   assert.doesNotMatch(status.text, /sync~spin|compare failed/);
   assert.equal(signals.length, 3);
+  assert.deepEqual(window.visibleTextEditors[1]!.revealed, [0], "retries and results do not scroll the reference again");
 });
 
 test("a hunk the model skipped is flagged alone, and Refresh asks again", async (t) => {
@@ -313,33 +314,99 @@ test("only the active pane guides the other pane, leaving both selections intact
   t.after(() => handlers.commands.get("codingCopilot.stop")!());
   await handlers.commands.get("codingCopilot.pickBranch")!();
   assert.deepEqual(b.outlined, [1]);
+  assert.deepEqual(b.revealed, [1]);
 
   window.activeTextEditor = b;
   await handlers.activate(b);
   assert.deepEqual(b.outlined, []);
   assert.deepEqual(a.outlined, [0]);
+  assert.deepEqual(a.revealed, [], "focus can precede the new selection");
   b.selection.active = { line: 3, character: 2 };
-  handlers.selection({ textEditor: b });
+  handlers.selection({ textEditor: b, kind: TextEditorSelectionChangeKind.Mouse });
   assert.deepEqual(a.outlined, [1]);
-  assert.equal(a.revealed.at(-1), 1);
+  assert.deepEqual(a.revealed, [1]);
   assert.equal(window.activeTextEditor, b);
   assert.deepEqual(a.selection.active, { line: 0, character: 0 });
-  const before = b.revealed.length;
-  handlers.selection({ textEditor: a });
+  handlers.selection({ textEditor: a, kind: undefined });
   await handlers.commands.get("codingCopilot.refresh")!();
-  assert.equal(b.revealed.length, before);
+  assert.deepEqual(b.revealed, [1]);
+  assert.deepEqual(a.revealed, [1], "refresh leaves my scroll position alone");
   assert.deepEqual(a.outlined, [1]);
 
   window.activeTextEditor = a;
   await handlers.activate(a);
+  assert.deepEqual(b.revealed, [1]);
   a.selection.active.line = 1;
-  handlers.selection({ textEditor: a });
+  handlers.selection({ textEditor: a, kind: TextEditorSelectionChangeKind.Keyboard });
   assert.deepEqual(a.outlined, []);
   assert.deepEqual(b.outlined, [3]);
-  assert.equal(b.revealed.at(-1), 3);
+  assert.deepEqual(b.revealed, [1, 3]);
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(b.revealed, [1, 3], "refresh leaves their scroll position alone");
   assert.deepEqual(b.selection.active, { line: 3, character: 2 });
   await handlers.commands.get("codingCopilot.stop")!();
   assert.deepEqual(b.outlined, []);
+});
+
+test("a new preview aligns once, and a selection that precedes focus acts only on activation", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "new\nbase\nlast");
+  const a = editor(join(mine, "file"), "base\nlast");
+  a.selection.active.line = 1;
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  const right = window.visibleTextEditors[1]!;
+  assert.deepEqual(right.revealed, [2]);
+  right.selection.active.line = 1;
+  handlers.selection({ textEditor: right, kind: TextEditorSelectionChangeKind.Command });
+  assert.deepEqual(a.revealed, []);
+  window.activeTextEditor = right;
+  await handlers.activate(right);
+  assert.deepEqual(a.revealed, [0]);
+  await handlers.activate(right);
+  assert.deepEqual(a.revealed, [0]);
+  // On a worktree reload VS Code shifts the selection before the disk refresh updates the blocks.
+  right.document.text = "intro\nnew\nbase\nlast";
+  await writeFile(right.document.uri.fsPath, right.document.text);
+  right.selection.active.line = 2;
+  handlers.selection({ textEditor: right, kind: undefined });
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(a.outlined, [0]);
+  assert.deepEqual(a.revealed, [0]);
+});
+
+test("switching between views of one document leaves just one paired outline", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "new\nbase");
+  const a = editor(join(mine, "file"), "base");
+  const b = editor(join(theirs, "file"), "new\nbase", 2);
+  const second = editor(a.document.uri, a.document.text, 3);
+  second.document = a.document;
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document, b.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, b, second];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  window.activeTextEditor = b;
+  await handlers.activate(b);
+  assert.deepEqual(a.outlined, [0]);
+  window.activeTextEditor = second;
+  await handlers.activate(second);
+  assert.deepEqual(window.visibleTextEditors.map((e) => e.outlined), [[], [1], []]);
+
+  const otherReference = editor(b.document.uri, b.document.text, 4);
+  otherReference.document = b.document;
+  window.visibleTextEditors.push(otherReference);
+  window.activeTextEditor = otherReference;
+  await handlers.activate(otherReference);
+  assert.deepEqual(window.visibleTextEditors.map((e) => e.outlined), [[0], [], [], []]);
 });
 
 test("applying every place makes my file identical to theirs, and hands the focus back", async (t) => {

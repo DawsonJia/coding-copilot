@@ -73,6 +73,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   #session: Session | undefined;
   #current: string | undefined;
   #theirsColumn: vscode.ViewColumn | undefined;
+  // Only a new pair or a selection change can request scrolling on the next cursor update.
+  #revealFrom: vscode.TextEditor | undefined;
   #watchers: vscode.Disposable[] = [];
   #worktreeWatch: { path: string; watcher: vscode.Disposable } | undefined;
 
@@ -243,25 +245,25 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
 
   async activate(editor: vscode.TextEditor | undefined): Promise<void> {
     const session = this.#session;
-    if (!session || !editor) return;
-    // Switching panes can leave the selection unchanged.
-    if (editor === this.#theirsEditor()) return this.#syncCursor();
-    const file = session.fileAt(editor.document.uri);
-    if (!file) return;
+    if (!session) return;
+    const file = editor && session.fileAt(editor.document.uri);
+    if (!editor || !file) return this.#syncCursor();
+    const opening = this.#current !== file.path;
     this.#current = file.path;
     if (!this.#edits.has(file.path)) session.updateMine(file, editor.document.getText());
-    this.#changed();
     const existing = this.#theirsEditor();
+    if (opening && existing) this.#revealFrom = editor;
+    this.#changed();
     if (existing) this.#theirsColumn = existing.viewColumn;
     else if (file.theirsExists) {
       const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#theirsColumn);
       const viewColumn =
         paneIsOpen && this.#theirsColumn !== editor.viewColumn ? this.#theirsColumn! : vscode.ViewColumn.Beside;
-      await this.#showTheirs(session, file.path, viewColumn);
+      await this.#showTheirs(session, file.path, viewColumn, editor);
     }
   }
 
-  async #showTheirs(session: Session, path: string, viewColumn: vscode.ViewColumn): Promise<void> {
+  async #showTheirs(session: Session, path: string, viewColumn: vscode.ViewColumn, alignFrom?: vscode.TextEditor): Promise<void> {
     const shown = await vscode.window.showTextDocument(this.#theirsUri(session, path), {
       viewColumn,
       preserveFocus: true,
@@ -269,6 +271,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     });
     if (this.#session !== session || this.#current !== path) return;
     this.#theirsColumn = shown.viewColumn;
+    this.#revealFrom = alignFrom;
     this.editorsChanged();
   }
 
@@ -304,8 +307,12 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     this.#scheduleRefresh();
   }
 
-  cursorMoved(editor: vscode.TextEditor): void {
-    if (editor === vscode.window.activeTextEditor) this.#syncCursor();
+  cursorMoved({ textEditor, kind }: vscode.TextEditorSelectionChangeEvent): void {
+    if (!this.#current) return;
+    // A reload can shift the cursor without a mouse, keyboard or command action.
+    this.#revealFrom = kind === undefined ? undefined : textEditor;
+    // The selection can arrive first. In that case, wait for the pane to become active.
+    if (textEditor === vscode.window.activeTextEditor) this.#syncCursor();
   }
 
   /** Verdicts of another model or a failed setup no longer count. */
@@ -454,6 +461,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   #theirsEditor(source: Source | undefined = this.#session): vscode.TextEditor | undefined {
     if (!source || this.#current === undefined) return undefined;
     const uri = this.#theirsUri(source, this.#current).toString();
+    const active = vscode.window.activeTextEditor;
+    if (active?.document.uri.toString() === uri) return active;
     return vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === uri);
   }
 
@@ -624,23 +633,25 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       editor.setDecorations(this.#hintInMine, isMine ? this.#hints(file!, editor.document) : []);
       editor.setDecorations(this.#todoInTheirs, editor === theirs ? ranges("todo", "theirs") : []);
       editor.setDecorations(this.#differentInTheirs, editor === theirs ? ranges("different", "theirs") : []);
-      if (!theirs || (!isMine && editor !== theirs)) editor.setDecorations(this.#pairedLine, []);
     }
   }
 
   #syncCursor(): void {
     const file = this.#file;
-    if (!file) return;
+    const source = vscode.window.activeTextEditor;
+    const reveal = source === this.#revealFrom;
+    this.#revealFrom = undefined;
     const mine = this.#mineEditor();
     const theirs = this.#theirsEditor();
-    const source = vscode.window.activeTextEditor;
-    if (!mine || !theirs || (source !== mine && source !== theirs)) return;
-    const target = source === mine ? theirs : mine;
+    const target = source && (source === mine ? theirs : source === theirs ? mine : undefined);
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (editor !== target) editor.setDecorations(this.#pairedLine, []);
+    }
+    if (!file || !source || !target) return;
     const line = pairedLine(file.blocks, source === mine ? "mine" : "theirs", source.selection.active.line);
     const range = new vscode.Range(line, 0, line, 0);
-    source.setDecorations(this.#pairedLine, []);
     target.setDecorations(this.#pairedLine, [range]);
-    target.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    if (reveal) target.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
   }
 
   #watch(folder: string, onChange: (uri: vscode.Uri) => void, pattern = "**/*"): vscode.Disposable {
@@ -673,7 +684,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(APPLY_BLOCK, (revision: number, index: number) => copilot.applyBlock(revision, index)),
     vscode.window.onDidChangeActiveTextEditor((editor) => copilot.activate(editor)),
     vscode.window.onDidChangeVisibleTextEditors(() => copilot.editorsChanged()),
-    vscode.window.onDidChangeTextEditorSelection(({ textEditor }) => copilot.cursorMoved(textEditor)),
+    vscode.window.onDidChangeTextEditorSelection((event) => copilot.cursorMoved(event)),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("codingCopilot.model")) copilot.modelChanged();
     }),

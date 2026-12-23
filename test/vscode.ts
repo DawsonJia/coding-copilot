@@ -60,6 +60,7 @@ export class ThemeColor {}
 export const StatusBarAlignment = {};
 export const ViewColumn = { Active: -1, Beside: -2, One: 1 };
 export const TextEditorRevealType = {};
+export const TextEditorSelectionChangeKind = { Keyboard: 1, Mouse: 2, Command: 3 };
 export const OverviewRulerLane = {};
 
 export function editor(path: string | Uri, text: string, viewColumn = 1) {
@@ -109,7 +110,7 @@ type Tab = { input: TabInputText };
 export const handlers = {
   commands: new Map<string, (...args: unknown[]) => Promise<void>>(),
   activate: async (_editor: Editor) => {},
-  selection: (_event: { textEditor: Editor }) => {},
+  selection: (_event: { textEditor: Editor; kind: number | undefined }) => {},
   change: (_event: { document: Editor["document"]; contentChanges: object[] }) => {},
   tree: { getChildren: (): FileState[] => [] },
   committed: { provideTextDocumentContent: (_uri: Uri): string | undefined => undefined },
