@@ -76,7 +76,10 @@ export function editor(path: string | Uri, text: string, viewColumn = 1) {
   };
   const decorations = new Map<object, string[]>();
   return {
-    document, viewColumn, selection: { active: { line: 0, character: 0 } }, revealRange: noop,
+    document, viewColumn, selection: { active: { line: 0, character: 0 } },
+    revealed: [] as number[],
+    outlined: [] as number[],
+    revealRange(range: Range) { this.revealed.push(range.start.line); },
     async edit(callback: (builder: { replace: (range: Range, text: string) => void }) => void) {
       callback({
         replace({ start, end }, text) {
@@ -89,8 +92,9 @@ export function editor(path: string | Uri, text: string, viewColumn = 1) {
       handlers.change({ document, contentChanges: [{}] });
       return true;
     },
-    setDecorations(type: object, options: { renderOptions?: { after: { contentText: string } } }[]) {
-      decorations.set(type, options.flatMap((o) => o.renderOptions?.after.contentText ?? []));
+    setDecorations(type: { border?: string }, options: (Range | { renderOptions: { after: { contentText: string } } })[]) {
+      if (type.border) this.outlined = options.flatMap((o) => o instanceof Range ? o.start.line : []);
+      decorations.set(type, options.flatMap((o) => o instanceof Range ? [] : o.renderOptions.after.contentText));
     },
     hints: () => [...decorations.values()].flat(),
   };
@@ -101,6 +105,7 @@ type Tab = { input: TabInputText };
 export const handlers = {
   commands: new Map<string, (...args: unknown[]) => Promise<void>>(),
   activate: async (_editor: Editor) => {},
+  selection: (_event: { textEditor: Editor }) => {},
   change: (_event: { document: Editor["document"]; contentChanges: object[] }) => {},
   tree: { getChildren: (): FileState[] => [] },
   committed: { provideTextDocumentContent: (_uri: Uri): string | undefined => undefined },
@@ -118,7 +123,7 @@ export const window = {
   visibleTextEditors: [] as Editor[],
   registerTreeDataProvider(_id: string, tree: typeof handlers.tree) { handlers.tree = tree; },
   createOutputChannel: () => ({ ...disposable, info: noop, error: noop }),
-  createTextEditorDecorationType: () => ({ ...disposable }),
+  createTextEditorDecorationType: (options: object) => ({ ...disposable, ...options }),
   createStatusBarItem: () => ({ ...disposable, show: noop, hide: noop }),
   showQuickPick: (choices: object[]) => choices[0],
   showInformationMessage: noop,
@@ -160,7 +165,7 @@ export const window = {
   },
   onDidChangeActiveTextEditor(cb: typeof handlers.activate) { handlers.activate = cb; },
   onDidChangeVisibleTextEditors: noop,
-  onDidChangeTextEditorSelection: noop,
+  onDidChangeTextEditorSelection(cb: typeof handlers.selection) { handlers.selection = cb; },
 };
 export const workspace = {
   workspaceFolders: [] as { uri: Uri }[],

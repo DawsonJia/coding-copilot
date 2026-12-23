@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compareWith, splitLines, toTheirsLine } from "../src/blocks.ts";
+import { compareWith, pairedLine, splitLines } from "../src/blocks.ts";
 import { renderComparison } from "../src/judge.ts";
 
 const blocks = (base: string, mine: string, theirs: string) =>
@@ -47,11 +47,15 @@ test("blocks cover every line of both sides in order", () => {
   assert.deepEqual([m, t], [5, 7]);
 });
 
-test("cursor maps by content, not by line number", () => {
+test("cursor maps by content in either direction, including unwritten lines", () => {
   const result = blocks("a\nb\nc", "a\nb\nc", "new1\nnew2\na\nb\nc");
-  assert.deepEqual([0, 1, 2].map((line) => toTheirsLine(result, line)), [2, 3, 4]);
-  assert.equal(toTheirsLine(blocks("a", "a\np\nq\nr", "a\nx"), 3), 1);
-  assert.equal(toTheirsLine(blocks("a", "a", ""), 0), 0);
+  assert.deepEqual([0, 1, 2].map((line) => pairedLine(result, "mine", line)), [2, 3, 4]);
+  assert.deepEqual([0, 1, 2, 3, 4].map((line) => pairedLine(result, "theirs", line)), [0, 0, 0, 1, 2]);
+  assert.equal(pairedLine(blocks("a", "a\np\nq\nr", "a\nx"), "mine", 3), 1);
+  assert.equal(pairedLine(blocks("a", "a", ""), "mine", 0), 0);
+  assert.equal(pairedLine(blocks("", "", "a\nb"), "theirs", 1), 0);
+  const middle = blocks("a\nb\nc", "a\nb\nc", "a\nx\ny\nb\nc");
+  assert.equal(pairedLine(middle, "theirs", 2), 1);
 });
 
 test("comparison numbers hunks consecutively and keeps todo separate", () => {
@@ -96,8 +100,9 @@ test("a reordered line is compared once on each side, not counted as unwritten",
   assert.deepEqual(kinds("a\nb", "a\nb", "b\na"), ["todo", "todo"]);
 });
 
-test("cursor stays within their last line after an EOF deletion", () => {
-  assert.equal(toTheirsLine(blocks("a\nb", "a\nb", "a"), 1), 0);
+test("cursor stays within the last line after an EOF deletion on either side", () => {
+  assert.equal(pairedLine(blocks("a\nb", "a\nb", "a"), "mine", 1), 0);
+  assert.equal(pairedLine(blocks("a", "a", "a\nb\nc"), "theirs", 2), 0);
 });
 
 test("a complete single-line function is compared with its whole body", () => {
@@ -105,7 +110,7 @@ test("a complete single-line function is compared with its whole body", () => {
 });
 
 test("blank lines shift the cursor without becoming edits", () => {
-  assert.equal(toTheirsLine(blocks("", "a\n\nb\nc", "a\nb\nc"), 2), 1);
+  assert.equal(pairedLine(blocks("", "a\n\nb\nc", "a\nb\nc"), "mine", 2), 1);
 });
 
 test("repeated lines stay between their surrounding unique statements", () => {
@@ -113,7 +118,8 @@ test("repeated lines stay between their surrounding unique statements", () => {
   const theirs = "x\n}\na\n}\nb\n}\nc";
   const result = blocks(mine, mine, theirs);
   assert.deepEqual(result.map((b) => b.kind), ["todo", "same"]);
-  assert.equal(toTheirsLine(result, 3), 5);
+  assert.equal(pairedLine(result, "mine", 3), 5);
+  assert.equal(pairedLine(result, "theirs", 5), 3);
   assert.deepEqual(kinds("a\nb", "b\na", "a\nb"), ["different", "different"]);
 });
 

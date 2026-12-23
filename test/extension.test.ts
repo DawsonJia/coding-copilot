@@ -299,6 +299,49 @@ test("a committed preview updates in place and closes when the file leaves the d
   assert.deepEqual(window.visibleTextEditors, [a, other]);
 });
 
+test("only the active pane guides the other pane, leaving both selections intact", async (t) => {
+  const { mine, theirs } = await repo(t);
+  const text = "new\nbase\nextra\nlast";
+  await writeFile(join(theirs, "file"), text);
+  const a = editor(join(mine, "file"), "base\nlast");
+  const b = editor(join(theirs, "file"), text, 2);
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document, b.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, b];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  assert.deepEqual(b.outlined, [1]);
+
+  window.activeTextEditor = b;
+  await handlers.activate(b);
+  assert.deepEqual(b.outlined, []);
+  assert.deepEqual(a.outlined, [0]);
+  b.selection.active = { line: 3, character: 2 };
+  handlers.selection({ textEditor: b });
+  assert.deepEqual(a.outlined, [1]);
+  assert.equal(a.revealed.at(-1), 1);
+  assert.equal(window.activeTextEditor, b);
+  assert.deepEqual(a.selection.active, { line: 0, character: 0 });
+  const before = b.revealed.length;
+  handlers.selection({ textEditor: a });
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.equal(b.revealed.length, before);
+  assert.deepEqual(a.outlined, [1]);
+
+  window.activeTextEditor = a;
+  await handlers.activate(a);
+  a.selection.active.line = 1;
+  handlers.selection({ textEditor: a });
+  assert.deepEqual(a.outlined, []);
+  assert.deepEqual(b.outlined, [3]);
+  assert.equal(b.revealed.at(-1), 3);
+  assert.deepEqual(b.selection.active, { line: 3, character: 2 });
+  await handlers.commands.get("codingCopilot.stop")!();
+  assert.deepEqual(b.outlined, []);
+});
+
 test("applying every place makes my file identical to theirs, and hands the focus back", async (t) => {
   const { mine, theirs } = await repo(t);
   const a = editor(join(mine, "file"), "base\n");

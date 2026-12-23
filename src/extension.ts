@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import * as vscode from "vscode";
-import { toTheirsLine, type Block } from "./blocks.ts";
+import { pairedLine, type Block } from "./blocks.ts";
 import { gitDir, listBranches, pathToRoot } from "./git.ts";
 import { ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
 import { Session, todoCount, type FileState } from "./session.ts";
@@ -83,7 +83,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   readonly #todoInMine = lineDecoration("diffEditor.removedLineBackground", "editorOverviewRuler.deletedForeground");
   readonly #differentInTheirs = lineDecoration("editor.findMatchHighlightBackground", "editorOverviewRuler.warningForeground");
   readonly #hintInMine = vscode.window.createTextEditorDecorationType({});
-  readonly #cursorInTheirs = vscode.window.createTextEditorDecorationType({
+  readonly #pairedLine = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     border: "1px solid",
     borderColor: new vscode.ThemeColor("focusBorder"),
@@ -232,6 +232,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   async activate(editor: vscode.TextEditor | undefined): Promise<void> {
     const session = this.#session;
     if (!session || !editor) return;
+    // Switching panes can leave the selection unchanged.
+    if (editor === this.#theirsEditor()) return this.#syncCursor();
     const file = session.fileAt(editor.document.uri);
     if (!file) return;
     this.#current = file.path;
@@ -291,7 +293,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   }
 
   cursorMoved(editor: vscode.TextEditor): void {
-    if (this.#isMine(editor)) this.#syncCursor();
+    if (editor === vscode.window.activeTextEditor) this.#syncCursor();
   }
 
   /** Verdicts of another model or a failed setup no longer count. */
@@ -597,20 +599,23 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       editor.setDecorations(this.#hintInMine, isMine ? this.#hints(file!, editor.document) : []);
       editor.setDecorations(this.#todoInTheirs, editor === theirs ? ranges("todo", "theirs") : []);
       editor.setDecorations(this.#differentInTheirs, editor === theirs ? ranges("different", "theirs") : []);
-      if (editor !== theirs) editor.setDecorations(this.#cursorInTheirs, []);
+      if (!theirs || (!isMine && editor !== theirs)) editor.setDecorations(this.#pairedLine, []);
     }
   }
 
   #syncCursor(): void {
     const file = this.#file;
+    if (!file) return;
     const mine = this.#mineEditor();
     const theirs = this.#theirsEditor();
-    if (!file || !mine || !theirs) return;
-    const line = toTheirsLine(file.blocks, mine.selection.active.line);
+    const source = vscode.window.activeTextEditor;
+    if (!mine || !theirs || (source !== mine && source !== theirs)) return;
+    const target = source === mine ? theirs : mine;
+    const line = pairedLine(file.blocks, source === mine ? "mine" : "theirs", source.selection.active.line);
     const range = new vscode.Range(line, 0, line, 0);
-    theirs.setDecorations(this.#cursorInTheirs, [range]);
-    // While I am reading their pane itself, leave its scroll position alone.
-    if (vscode.window.activeTextEditor !== theirs) theirs.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    source.setDecorations(this.#pairedLine, []);
+    target.setDecorations(this.#pairedLine, [range]);
+    target.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
   }
 
   #watch(folder: string, onChange: (uri: vscode.Uri) => void, pattern = "**/*"): vscode.Disposable {
@@ -623,7 +628,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
 
   dispose(): void {
     this.#reset();
-    for (const item of [this.#log, this.#stateChanged, this.#committedChanged, this.#diagnostics, this.#status, this.#todoInTheirs, this.#todoInMine, this.#differentInTheirs, this.#hintInMine, this.#cursorInTheirs]) {
+    for (const item of [this.#log, this.#stateChanged, this.#committedChanged, this.#diagnostics, this.#status, this.#todoInTheirs, this.#todoInMine, this.#differentInTheirs, this.#hintInMine, this.#pairedLine]) {
       item.dispose();
     }
   }
