@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import * as vscode from "vscode";
-import { toTheirsLine, type Block } from "./blocks.ts";
+import { pairedLine, type Block } from "./blocks.ts";
 import { gitDir, listBranches, pathToRoot } from "./git.ts";
 import { ComparisonError, failureMessage, judge, renderComparison, type ModelConfig, type Verdict } from "./judge.ts";
 import { Session, todoCount, type FileState } from "./session.ts";
@@ -12,6 +12,7 @@ const JUDGE_DELAY_MS = 1500;
 const COMPARISON_TIMEOUT_MS = 60_000;
 // Read-only documents for a branch that has no files on disk, at /<branch>/<path>.
 const COMMITTED_SCHEME = "coding-copilot";
+const APPLY_BLOCK = "codingCopilot.applyBlock";
 // Git stores refs in loose files, packed-refs or reftable. A linked worktree has its own HEAD.
 // Directory removal can arrive as a single event for the parent.
 const GIT_METADATA = "{HEAD,refs/heads/**,packed-refs,reftable/tables.list," +
@@ -29,10 +30,17 @@ function openText(path: string): string | undefined {
     ?.getText();
 }
 
-/** The lines their pane shows, unless they are not the compared ones: it has unsaved edits, or a refresh is still due. */
-function comparedLines(document: vscode.TextDocument, file: FileState): string[] | undefined {
-  const [shown, compared] = [document.getText(), file.theirsText].map((text) => text.replaceAll("\r\n", "\n"));
-  return shown === compared ? shown!.split("\n") : undefined;
+/** Edits can still be waiting for a diff on my side or a disk refresh on theirs. */
+function showsComparison(file: FileState, mine: vscode.TextDocument | undefined, theirs: vscode.TextDocument): boolean {
+  return mine?.getText() === file.mineText && theirs.getText().replaceAll("\r\n", "\n") === file.theirsText.replaceAll("\r\n", "\n");
+}
+
+function applyTitle(file: FileState, { mine: { start, end } }: Block, deletion: boolean): string {
+  if (!file.mine.slice(start, end).some(Boolean)) return "应用";
+  // The empty line after a final newline does not count as a replaced line.
+  const count = end - start - Number(end === file.mine.length && file.mineText.endsWith("\n"));
+  const lines = count === 1 ? `第 ${start + 1} 行` : `第 ${start + 1}-${start + count} 行, 共 ${count} 行`;
+  return `应用 (${deletion ? "删除" : "替换"}编辑区${lines})`;
 }
 
 const lineDecoration = (background: string, ruler: string) =>
@@ -59,22 +67,25 @@ interface Run {
 /** Where their side is read from. */
 type Source = Pick<Session, "branch" | "worktree">;
 
-class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocumentContentProvider, vscode.CodeLensProvider, vscode.Disposable {
+class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocumentContentProvider, vscode.HoverProvider, vscode.Disposable {
   #session: Session | undefined;
   #current: string | undefined;
   #theirsColumn: vscode.ViewColumn | undefined;
+  // Only a new pair or a selection change can request scrolling on the next cursor update.
+  #revealFrom: vscode.TextEditor | undefined;
   #watchers: vscode.Disposable[] = [];
   #worktreeWatch: { path: string; watcher: vscode.Disposable } | undefined;
 
-  #edits = new Map<string, NodeJS.Timeout>();
+  #edits = new Map<string, { timer: NodeJS.Timeout; reason: vscode.TextDocumentChangeReason | undefined }>();
   // A block array belongs to one snapshot. Session preserves it across unchanged refreshes.
   #outcomes = new WeakMap<Block[], Outcome>();
   #run: Run | undefined;
+  #applySnapshot: Pick<FileState, "blocks" | "mineText" | "theirsText"> | undefined;
+  #applyRevision = 0;
 
   readonly #log = vscode.window.createOutputChannel("Coding Copilot", { log: true });
   readonly #stateChanged = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.#stateChanged.event;
-  readonly onDidChangeCodeLenses = this.#stateChanged.event;
   readonly #committedChanged = new vscode.EventEmitter<vscode.Uri>();
   readonly onDidChange = this.#committedChanged.event;
   readonly #diagnostics = vscode.languages.createDiagnosticCollection("codingCopilot");
@@ -83,7 +94,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   readonly #todoInMine = lineDecoration("diffEditor.removedLineBackground", "editorOverviewRuler.deletedForeground");
   readonly #differentInTheirs = lineDecoration("editor.findMatchHighlightBackground", "editorOverviewRuler.warningForeground");
   readonly #hintInMine = vscode.window.createTextEditorDecorationType({});
-  readonly #cursorInTheirs = vscode.window.createTextEditorDecorationType({
+  readonly #pairedLine = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     border: "1px solid",
     borderColor: new vscode.ThemeColor("focusBorder"),
@@ -196,12 +207,13 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   #reset(): void {
     this.#session = undefined;
     this.#current = undefined;
+    this.#applySnapshot = undefined;
     this.#theirsColumn = undefined;
     this.#watchers.forEach((watcher) => watcher.dispose());
     this.#watchers = [];
     this.#worktreeWatch?.watcher.dispose();
     this.#worktreeWatch = undefined;
-    this.#edits.forEach((timer) => clearTimeout(timer));
+    this.#edits.forEach(({ timer }) => clearTimeout(timer));
     this.#edits.clear();
     clearTimeout(this.#refreshTimer);
     this.#cancelRun();
@@ -231,13 +243,15 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
 
   async activate(editor: vscode.TextEditor | undefined): Promise<void> {
     const session = this.#session;
-    if (!session || !editor) return;
-    const file = session.fileAt(editor.document.uri);
-    if (!file) return;
+    if (!session) return;
+    const file = editor && session.fileAt(editor.document.uri);
+    if (!editor || !file) return this.#syncCursor();
+    const opening = this.#current !== file.path;
     this.#current = file.path;
     if (!this.#edits.has(file.path)) session.updateMine(file, editor.document.getText());
-    this.#changed();
     const existing = this.#theirsEditor();
+    if (opening && existing) this.#revealFrom = editor;
+    this.#changed();
     if (existing) this.#theirsColumn = existing.viewColumn;
     else if (file.theirsExists) {
       const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#theirsColumn);
@@ -255,17 +269,19 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     });
     if (this.#session !== session || this.#current !== path) return;
     this.#theirsColumn = shown.viewColumn;
+    this.#revealFrom = this.#mineEditor();
     this.editorsChanged();
   }
 
-  edited(document: vscode.TextDocument): void {
+  edited({ document, contentChanges, reason }: vscode.TextDocumentChangeEvent): void {
+    if (!contentChanges.length) return;
     // Their pane catches up with new commits only after the refresh that already decorated it.
     if (document.uri.scheme === COMMITTED_SCHEME) this.editorsChanged();
     const session = this.#session;
     const path = session?.fileAt(document.uri)?.path;
     if (!session || !path) return;
     const previous = this.#edits.get(path);
-    clearTimeout(previous);
+    clearTimeout(previous?.timer);
     const timer = setTimeout(() => {
       this.#edits.delete(path);
       const file = session.files.get(path);
@@ -273,7 +289,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       session.updateMine(file, document.getText());
       this.#changed(path === this.#current ? JUDGE_DELAY_MS - DIFF_DELAY_MS : JUDGE_DELAY_MS);
     }, DIFF_DELAY_MS);
-    this.#edits.set(path, timer);
+    this.#edits.set(path, { timer, reason });
     // Cancel immediately, including when typing never pauses long enough for a diff.
     if (!previous) this.#changed();
   }
@@ -281,7 +297,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   closed(document: vscode.TextDocument): void {
     const path = this.#session?.fileAt(document.uri)?.path;
     if (!path) return;
-    clearTimeout(this.#edits.get(path));
+    clearTimeout(this.#edits.get(path)?.timer);
     this.#edits.delete(path);
     if (path === this.#current) {
       this.#current = undefined;
@@ -290,8 +306,17 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     this.#scheduleRefresh();
   }
 
-  cursorMoved(editor: vscode.TextEditor): void {
-    if (this.#isMine(editor)) this.#syncCursor();
+  cursorMoved({ textEditor, kind }: vscode.TextEditorSelectionChangeEvent): void {
+    if (!this.#current) return;
+    // Paste and backspace can lack a selection kind. Undo/redo can even leave the document clean.
+    const edit = this.#isMine(textEditor) && this.#edits.get(this.#current);
+    if (kind !== undefined || (edit && (textEditor.document.isDirty || edit.reason !== undefined))) {
+      this.#revealFrom = textEditor;
+    } else if (this.#revealFrom === textEditor) {
+      this.#revealFrom = undefined;
+    }
+    // The selection can arrive first. In that case, wait for the pane to become active.
+    if (textEditor === vscode.window.activeTextEditor) this.#syncCursor();
   }
 
   /** Verdicts of another model or a failed setup no longer count. */
@@ -332,42 +357,55 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
 
   // --- Applying their side ---
 
-  /**
-   * A button above each place that differs. It is in their pane, because there it does not shift the lines I am typing on.
-   * Equivalent places keep theirs: the comments they lack may still be worth taking.
-   */
-  provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
-    const session = this.#session;
-    const file = this.#file;
-    if (!session || !file || document.uri.toString() !== this.#theirsUri(session, file.path).toString()) return [];
-    if (!comparedLines(document, file)) return [];
-    return file.blocks.flatMap((block) => {
-      if (block.kind === "same") return [];
-      const mine = file.mine.slice(block.mine.start, block.mine.end);
-      const isDeletion = !file.theirs.slice(block.theirs.start, block.theirs.end).some(Boolean);
-      // What follows the final line break of my file is not a line, although it is shown as one.
-      const replaced = mine.length - Number(block.mine.end === file.mine.length && file.mineText.endsWith("\n"));
-      const title = mine.some(Boolean) ? `应用 (${isDeletion ? "删除" : "替换"}你这侧 ${replaced} 行)` : "应用";
-      // A deletion at the end of the file has no line of its own.
-      const line = Math.min(block.theirs.start, file.theirs.length - 1);
-      return [new vscode.CodeLens(new vscode.Range(line, 0, line, 0), { command: "codingCopilot.applyBlock", title, arguments: [block] })];
-    });
+  // A command URI cannot carry block identity. Whitespace edits can even reuse the same blocks.
+  #matchesSnapshot({ blocks, mineText, theirsText }: FileState): boolean {
+    const last = this.#applySnapshot;
+    return last?.blocks === blocks && last.mineText === mineText && last.theirsText === theirsText;
   }
 
-  async applyBlock(block: Block): Promise<void> {
+  provideHover(document: vscode.TextDocument, { line }: vscode.Position): vscode.Hover | undefined {
+    const file = this.#file;
+    if (!file || document !== this.#theirsEditor()?.document) return;
+    // Two deletions can share the same surviving line. Keep their original block indices.
+    const changes = [];
+    for (const [index, block] of file.blocks.entries()) {
+      const { start, end } = block.theirs;
+      if (block.kind === "same" || line < start - 1 || line > end) continue;
+      const deletion = !file.theirs.slice(start, end).some(Boolean);
+      // Gaps include the surrounding blanks. The next match is nonblank, as is the previous one at EOF.
+      const anchor = end < file.theirs.length ? end : Math.max(0, start - 1);
+      if (deletion ? line === anchor : start <= line && line < end) {
+        changes.push({ index, title: applyTitle(file, block, deletion) });
+      }
+    }
+    if (!changes.length || !showsComparison(file, this.#mineEditor()?.document, document)) return;
+
+    if (!this.#matchesSnapshot(file)) {
+      const { blocks, mineText, theirsText } = file;
+      this.#applySnapshot = { blocks, mineText, theirsText };
+      this.#applyRevision++;
+    }
+    const links = changes.map(({ index, title }) => {
+      const args = encodeURIComponent(JSON.stringify([this.#applyRevision, index]));
+      const link = new vscode.MarkdownString(`[${title}](command:${APPLY_BLOCK}?${args})`);
+      link.isTrusted = { enabledCommands: [APPLY_BLOCK] };
+      return link;
+    });
+    return new vscode.Hover(links);
+  }
+
+  async applyBlock(revision: number, index: number): Promise<void> {
     const session = this.#session;
     const file = this.#file;
     const editor = this.#mineEditor();
     const pane = this.#theirsEditor();
-    if (!session || !file || !editor || !pane) return;
+    if (!session || !file || !editor || !pane || revision !== this.#applyRevision || !this.#matchesSnapshot(file)) return;
     const { document } = editor;
-    session.updateMine(file, document.getText());
-    const shown = comparedLines(pane.document, file);
-    // The button is from before the latest edit on either side. It is about to be replaced or removed.
-    if (!shown || !file.blocks.includes(block)) return;
+    const block = file.blocks[index];
+    if (!Number.isInteger(index) || !block || block.kind === "same" || !showsComparison(file, document, pane.document)) return;
 
     const { start, end } = block.mine;
-    const theirs = shown.slice(block.theirs.start, block.theirs.end);
+    const theirs = file.theirsText.split(/\r?\n/).slice(block.theirs.start, block.theirs.end);
     // Lines are replaced with the line break after them. My last line has none, so there it is the one before.
     const atEnd = end === document.lineCount;
     const range = atEnd && start > 0
@@ -376,11 +414,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     const lines = !atEnd ? [...theirs, ""] : start > 0 ? ["", ...theirs] : theirs;
     if (!(await editor.edit((builder) => builder.replace(document.validateRange(range), lines.join("\n"))))) return;
 
-    // The cursor moves now, and mapping it to their side cannot wait for the delayed diff.
+    // Invalidate the old hover links even if the next hover precedes the delayed diff.
     session.updateMine(file, document.getText());
     const last = Math.min(start + Math.max(theirs.length - 1, 0), document.lineCount - 1);
     const cursor = document.lineAt(last).range.end;
-    // Clicking the button focused their pane, where undo would not reach my file.
+    // Give focus back to my file so undo reaches the edit.
     await vscode.window.showTextDocument(document, { viewColumn: editor.viewColumn, selection: new vscode.Range(cursor, cursor) });
   }
 
@@ -427,6 +465,8 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   #theirsEditor(source: Source | undefined = this.#session): vscode.TextEditor | undefined {
     if (!source || this.#current === undefined) return undefined;
     const uri = this.#theirsUri(source, this.#current).toString();
+    const active = vscode.window.activeTextEditor;
+    if (active?.document.uri.toString() === uri) return active;
     return vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === uri);
   }
 
@@ -597,20 +637,30 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       editor.setDecorations(this.#hintInMine, isMine ? this.#hints(file!, editor.document) : []);
       editor.setDecorations(this.#todoInTheirs, editor === theirs ? ranges("todo", "theirs") : []);
       editor.setDecorations(this.#differentInTheirs, editor === theirs ? ranges("different", "theirs") : []);
-      if (editor !== theirs) editor.setDecorations(this.#cursorInTheirs, []);
     }
   }
 
   #syncCursor(): void {
     const file = this.#file;
+    const source = vscode.window.activeTextEditor;
+    // Never map the new cursor through the old blocks. Keep only the active pane's pending move.
+    if (file && this.#edits.has(file.path)) {
+      if (this.#revealFrom !== source) this.#revealFrom = undefined;
+      return;
+    }
+    const reveal = source === this.#revealFrom;
+    this.#revealFrom = undefined;
     const mine = this.#mineEditor();
     const theirs = this.#theirsEditor();
-    if (!file || !mine || !theirs) return;
-    const line = toTheirsLine(file.blocks, mine.selection.active.line);
+    const target = source && (source === mine ? theirs : source === theirs ? mine : undefined);
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (editor !== target) editor.setDecorations(this.#pairedLine, []);
+    }
+    if (!file || !source || !target) return;
+    const line = pairedLine(file.blocks, source === mine ? "mine" : "theirs", source.selection.active.line);
     const range = new vscode.Range(line, 0, line, 0);
-    theirs.setDecorations(this.#cursorInTheirs, [range]);
-    // While I am reading their pane itself, leave its scroll position alone.
-    if (vscode.window.activeTextEditor !== theirs) theirs.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    target.setDecorations(this.#pairedLine, [range]);
+    if (reveal) target.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
   }
 
   #watch(folder: string, onChange: (uri: vscode.Uri) => void, pattern = "**/*"): vscode.Disposable {
@@ -623,7 +673,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
 
   dispose(): void {
     this.#reset();
-    for (const item of [this.#log, this.#stateChanged, this.#committedChanged, this.#diagnostics, this.#status, this.#todoInTheirs, this.#todoInMine, this.#differentInTheirs, this.#hintInMine, this.#cursorInTheirs]) {
+    for (const item of [this.#log, this.#stateChanged, this.#committedChanged, this.#diagnostics, this.#status, this.#todoInTheirs, this.#todoInMine, this.#differentInTheirs, this.#hintInMine, this.#pairedLine]) {
       item.dispose();
     }
   }
@@ -635,21 +685,19 @@ export function activate(context: vscode.ExtensionContext): void {
     copilot,
     vscode.window.registerTreeDataProvider("codingCopilot.files", copilot),
     vscode.workspace.registerTextDocumentContentProvider(COMMITTED_SCHEME, copilot),
-    vscode.languages.registerCodeLensProvider([{ scheme: "file" }, { scheme: COMMITTED_SCHEME }], copilot),
+    vscode.languages.registerHoverProvider([{ scheme: "file" }, { scheme: COMMITTED_SCHEME }], copilot),
     vscode.commands.registerCommand("codingCopilot.pickBranch", () => copilot.pickBranch()),
     vscode.commands.registerCommand("codingCopilot.refresh", () => copilot.retry()),
     vscode.commands.registerCommand("codingCopilot.stop", () => copilot.stop()),
     vscode.commands.registerCommand("codingCopilot.openFile", (path: string) => copilot.openMine(path)),
-    vscode.commands.registerCommand("codingCopilot.applyBlock", (block: Block) => copilot.applyBlock(block)),
+    vscode.commands.registerCommand(APPLY_BLOCK, (revision: number, index: number) => copilot.applyBlock(revision, index)),
     vscode.window.onDidChangeActiveTextEditor((editor) => copilot.activate(editor)),
     vscode.window.onDidChangeVisibleTextEditors(() => copilot.editorsChanged()),
-    vscode.window.onDidChangeTextEditorSelection(({ textEditor }) => copilot.cursorMoved(textEditor)),
+    vscode.window.onDidChangeTextEditorSelection((event) => copilot.cursorMoved(event)),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("codingCopilot.model")) copilot.modelChanged();
     }),
-    vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
-      if (contentChanges.length) copilot.edited(document);
-    }),
+    vscode.workspace.onDidChangeTextDocument((event) => copilot.edited(event)),
     vscode.workspace.onDidCloseTextDocument((document) => copilot.closed(document)),
   );
 }

@@ -160,11 +160,12 @@ export function compareWith(base: string[], theirs: string[]): (mine: string[]) 
   };
 }
 
-/** Maps a line of my file to the corresponding line of theirs. */
-export function toTheirsLine(blocks: Block[], line: number): number {
+/** A missing span points to its insertion line, or the last line at EOF. */
+export function pairedLine(blocks: Block[], from: "mine" | "theirs", line: number): number {
+  const to = from === "mine" ? "theirs" : "mine";
   const last = blocks.at(-1)!;
-  const block = blocks.find(({ mine }) => line < mine.end) ?? last;
-  const lastOffset = Math.max(block.theirs.end - block.theirs.start - 1, 0);
-  const mapped = block.theirs.start + Math.min(Math.max(line - block.mine.start, 0), lastOffset);
-  return Math.min(mapped, last.theirs.end - 1);
+  const block = blocks.find((b) => line < b[from].end) ?? last;
+  const { start, end } = block[to];
+  const offset = Math.min(line - block[from].start, Math.max(end - start - 1, 0));
+  return Math.min(start + offset, last[to].end - 1);
 }

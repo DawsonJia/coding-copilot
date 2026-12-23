@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ExtensionContext } from "vscode";
 import { commit, git, repo } from "./repo.ts";
-import { changedOnDisk, editor, handlers, Uri, window, workspace } from "./vscode.ts";
+import { changedOnDisk, editor, handlers, TextDocumentChangeReason, TextEditorSelectionChangeKind, Uri, window, workspace } from "./vscode.ts";
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -142,6 +142,7 @@ test("deadline, manual retry, late response and malformed success all settle the
   assert.deepEqual(a.hints(), ["✓ 逻辑一致"]);
   assert.doesNotMatch(status.text, /sync~spin|compare failed/);
   assert.equal(signals.length, 3);
+  assert.deepEqual(window.visibleTextEditors[1]!.revealed, [0], "retries and results do not scroll the reference again");
 });
 
 test("a hunk the model skipped is flagged alone, and Refresh asks again", async (t) => {
@@ -224,6 +225,31 @@ test("their pane follows a branch from its worktree to its commits until it is d
   assert.deepEqual(window.visibleTextEditors, [a]);
 });
 
+test("a replacement reference aligns to the active editor once in either checkout direction", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "intro\nbase\nlast");
+  commit(theirs);
+  const a = editor(join(mine, "file"), "base\nlast");
+  a.selection.active.line = 1;
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  for (const ref of ["--detach", "theirs"]) {
+    const previous = window.visibleTextEditors[1];
+    git(theirs, "switch", "-q", ref);
+    await handlers.commands.get("codingCopilot.refresh")!();
+    const right = window.visibleTextEditors[1]!;
+    assert.notEqual(right, previous);
+    assert.equal(window.activeTextEditor, a);
+    assert.deepEqual(right.outlined, [2]);
+    assert.deepEqual(right.revealed, [2]);
+  }
+});
+
 test("a moved branch only replaces its own visible pane, and never takes the focus", async (t) => {
   const { mine, theirs } = await repo(t);
   await writeFile(join(theirs, "file"), "committed");
@@ -299,6 +325,180 @@ test("a committed preview updates in place and closes when the file leaves the d
   assert.deepEqual(window.visibleTextEditors, [a, other]);
 });
 
+test("only the active pane guides the other pane, leaving both selections intact", async (t) => {
+  const { mine, theirs } = await repo(t);
+  const text = "new\nbase\nextra\nlast";
+  await writeFile(join(theirs, "file"), text);
+  const a = editor(join(mine, "file"), "base\nlast");
+  const b = editor(join(theirs, "file"), text, 2);
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document, b.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, b];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  assert.deepEqual(b.outlined, [1]);
+  assert.deepEqual(b.revealed, [1]);
+
+  window.activeTextEditor = b;
+  await handlers.activate(b);
+  assert.deepEqual(b.outlined, []);
+  assert.deepEqual(a.outlined, [0]);
+  assert.deepEqual(a.revealed, [], "focus can precede the new selection");
+  b.selection.active = { line: 3, character: 2 };
+  handlers.selection({ textEditor: b, kind: TextEditorSelectionChangeKind.Mouse });
+  assert.deepEqual(a.outlined, [1]);
+  assert.deepEqual(a.revealed, [1]);
+  assert.equal(window.activeTextEditor, b);
+  assert.deepEqual(a.selection.active, { line: 0, character: 0 });
+  handlers.selection({ textEditor: a, kind: undefined });
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(b.revealed, [1]);
+  assert.deepEqual(a.revealed, [1], "refresh leaves my scroll position alone");
+  assert.deepEqual(a.outlined, [1]);
+
+  window.activeTextEditor = a;
+  await handlers.activate(a);
+  assert.deepEqual(b.revealed, [1]);
+  a.selection.active.line = 1;
+  handlers.selection({ textEditor: a, kind: TextEditorSelectionChangeKind.Keyboard });
+  assert.deepEqual(a.outlined, []);
+  assert.deepEqual(b.outlined, [3]);
+  assert.deepEqual(b.revealed, [1, 3]);
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(b.revealed, [1, 3], "refresh leaves their scroll position alone");
+  assert.deepEqual(b.selection.active, { line: 3, character: 2 });
+  await handlers.commands.get("codingCopilot.stop")!();
+  assert.deepEqual(b.outlined, []);
+});
+
+test("typing and pasting scroll once using the latest diff, even when selection kind is missing", async (t) => {
+  const { mine, theirs } = await repo(t);
+  const head = Array.from({ length: 10 }, (_, i) => `head ${i}`);
+  const extra = Array.from({ length: 200 }, (_, i) => `extra ${i}`);
+  const tail = Array.from({ length: 100 }, (_, i) => `tail ${i}`);
+  const text = (...middle: string[]) => [...head, ...middle, ...tail].join("\n");
+  const a = editor(join(mine, "file"), text(extra[0]!));
+  const b = editor(join(theirs, "file"), text(...extra), 2);
+  await writeFile(b.document.uri.fsPath, b.document.text);
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document, b.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, b];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  b.revealed.length = 0;
+  const edit = (value: string, line: number, kind?: number, reason?: number) => {
+    a.document.text = value;
+    handlers.change({ document: a.document, contentChanges: [{}], reason });
+    a.selection.active.line = line;
+    handlers.selection({ textEditor: a, kind });
+  };
+  const settle = (line: number) => {
+    t.mock.timers.tick(149);
+    assert.deepEqual(b.revealed, [], "no premature jump into the unchanged tail");
+    t.mock.timers.tick(1);
+    assert.deepEqual(b.revealed.splice(0), [line]);
+    assert.deepEqual(b.outlined, [line]);
+  };
+  a.document.isDirty = true;
+  edit(text(extra[0]!, ""), 11, TextEditorSelectionChangeKind.Keyboard);
+  settle(11);
+  edit(text(extra[0]!), 10); // Backspace
+  settle(10);
+  edit(text(...extra.slice(0, 50)), 59); // Multi-line paste
+  settle(59);
+  a.document.isDirty = false;
+  edit(text(extra[0]!), 10, undefined, TextDocumentChangeReason.Undo);
+  settle(10);
+  edit(text(...extra.slice(0, 50)), 59, undefined, TextDocumentChangeReason.Redo);
+  settle(59);
+  edit(text(extra[0]!), 10); // Disk reload
+  t.mock.timers.tick(150);
+  assert.deepEqual(b.revealed, []);
+  assert.deepEqual(b.outlined, [10]);
+
+  edit(text(extra[0]!, ""), 11, TextEditorSelectionChangeKind.Keyboard);
+  t.mock.timers.tick(100);
+  edit(text(...extra.slice(0, 3)), 12, TextEditorSelectionChangeKind.Keyboard);
+  handlers.selection({ textEditor: b, kind: undefined });
+  settle(12);
+
+  edit(text(...extra.slice(0, 4)), 13, TextEditorSelectionChangeKind.Keyboard);
+  window.activeTextEditor = b;
+  await handlers.activate(b);
+  window.activeTextEditor = a;
+  await handlers.activate(a);
+  t.mock.timers.tick(150);
+  assert.deepEqual(b.outlined, [13]);
+  assert.deepEqual(b.revealed, [], "changing focus cancels the pending reveal");
+  assert.deepEqual(a.revealed, []);
+});
+
+test("a new preview aligns once, and a selection that precedes focus acts only on activation", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "new\nbase\nlast");
+  const a = editor(join(mine, "file"), "base\nlast");
+  a.selection.active.line = 1;
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  const right = window.visibleTextEditors[1]!;
+  assert.deepEqual(right.revealed, [2]);
+  right.selection.active.line = 1;
+  handlers.selection({ textEditor: right, kind: TextEditorSelectionChangeKind.Command });
+  assert.deepEqual(a.revealed, []);
+  window.activeTextEditor = right;
+  await handlers.activate(right);
+  assert.deepEqual(a.revealed, [0]);
+  await handlers.activate(right);
+  assert.deepEqual(a.revealed, [0]);
+  // On a worktree reload VS Code shifts the selection before the disk refresh updates the blocks.
+  right.document.text = "intro\nnew\nbase\nlast";
+  await writeFile(right.document.uri.fsPath, right.document.text);
+  right.selection.active.line = 2;
+  handlers.selection({ textEditor: right, kind: undefined });
+  await handlers.commands.get("codingCopilot.refresh")!();
+  assert.deepEqual(a.outlined, [0]);
+  assert.deepEqual(a.revealed, [0]);
+});
+
+test("switching between views of one document leaves just one paired outline", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "new\nbase");
+  const a = editor(join(mine, "file"), "base");
+  const b = editor(join(theirs, "file"), "new\nbase", 2);
+  const second = editor(a.document.uri, a.document.text, 3);
+  second.document = a.document;
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document, b.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, b, second];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  window.activeTextEditor = b;
+  await handlers.activate(b);
+  assert.deepEqual(a.outlined, [0]);
+  window.activeTextEditor = second;
+  await handlers.activate(second);
+  assert.deepEqual(window.visibleTextEditors.map((e) => e.outlined), [[], [1], []]);
+
+  const otherReference = editor(b.document.uri, b.document.text, 4);
+  otherReference.document = b.document;
+  window.visibleTextEditors.push(otherReference);
+  window.activeTextEditor = otherReference;
+  await handlers.activate(otherReference);
+  assert.deepEqual(window.visibleTextEditors.map((e) => e.outlined), [[0], [], [], []]);
+});
+
 test("applying every place makes my file identical to theirs, and hands the focus back", async (t) => {
   const { mine, theirs } = await repo(t);
   const a = editor(join(mine, "file"), "base\n");
@@ -312,10 +512,23 @@ test("applying every place makes my file identical to theirs, and hands the focu
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await handlers.commands.get("codingCopilot.pickBranch")!();
   const right = window.visibleTextEditors[1]!;
-  const lenses = () => handlers.lenses.provideCodeLenses(right.document);
-  const click = async ({ command }: ReturnType<typeof lenses>[number]) => {
+  const hover = (line: number, doc = right.document) => handlers.hover.provideHover(doc, { line, character: 0 })?.contents;
+  // Walk the document as a reader would. Each line in a block offers the same link.
+  const links = () => {
+    const found = new Map<string, { line: number; title: string; args: number[] }>();
+    for (let line = 0; line < right.document.lineCount; line++) {
+      for (const link of hover(line) ?? []) {
+        if (found.has(link.value)) continue;
+        assert.deepEqual(link.isTrusted, { enabledCommands: ["codingCopilot.applyBlock"] });
+        const [, title, args] = /^\[(.+)\]\(command:codingCopilot\.applyBlock\?(.+)\)$/.exec(link.value)!;
+        found.set(link.value, { line, title: title!, args: JSON.parse(decodeURIComponent(args!)) });
+      }
+    }
+    return [...found.values()];
+  };
+  const click = async ({ args }: ReturnType<typeof links>[number]) => {
     window.activeTextEditor = right;
-    await handlers.commands.get(command.command)!(...command.arguments);
+    await handlers.commands.get("codingCopilot.applyBlock")!(...args);
   };
   const start = async (from: string, to: string) => {
     a.document.text = from;
@@ -325,62 +538,79 @@ test("applying every place makes my file identical to theirs, and hands the focu
     await handlers.commands.get("codingCopilot.refresh")!();
   };
 
-  // My file, theirs, and for each button its title, its line and my file after clicking it alone.
+  // My file, theirs, and for each link its title, first line and my file after clicking it alone.
   const cases: [string, string, [string, number, string][]][] = [
     ["base\n", "// why  \nbase\nnew\n", [["应用", 0, "// why  \nbase\n"], ["应用", 2, "base\nnew\n"]]],
     ["base", "base\nnew", [["应用", 1, "base\nnew"]]],
-    ["base\nmine", "base", [["应用 (删除你这侧 1 行)", 0, "base"]]],
-    ["base\nmine\nend", "base\nend", [["应用 (删除你这侧 1 行)", 1, "base\nend"]]],
+    ["first\nold\n", "first\n", [["应用 (删除编辑区第 2 行)", 0, "first\n"]]],
+    ["first\n\nold\n\nend", "first\n\nend", [["应用 (删除编辑区第 2-4 行, 共 3 行)", 2, "first\n\nend"]]],
+    ["base\nmine", "base", [["应用 (删除编辑区第 2 行)", 0, "base"]]],
+    ["base\nmine\nend", "base\nend", [["应用 (删除编辑区第 2 行)", 1, "base\nend"]]],
+    ["old\n", "", [["应用 (删除编辑区第 1 行)", 0, ""]]],
+    ["head\nold\nend", "head\nnew\nend", [["应用 (替换编辑区第 2 行)", 1, "head\nnew\nend"]]],
+    ["x\nlast\ny", "last", [["应用 (删除编辑区第 1 行)", 0, "last\ny"], ["应用 (删除编辑区第 3 行)", 0, "x\nlast"]]],
+    ["x\nlast\ny\n", "last\n", [["应用 (删除编辑区第 1 行)", 0, "last\ny\n"], ["应用 (删除编辑区第 3 行)", 0, "x\nlast\n"]]],
     ["", "a\n\nb  \n", [["应用", 0, "a\n\nb  \n"]]],
-    ["x\n\n\ny\nend", "z\nend", [["应用 (替换你这侧 4 行)", 0, "z\nend"]]],
-    ["x\n\n\ny\n", "z\n", [["应用 (替换你这侧 4 行)", 0, "z\n"]]],
-    ["x\n ", "z\n", [["应用 (替换你这侧 2 行)", 0, "z\n"]]],
-    ["f(x)", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)"], ["应用", 1, "f(x)\nbody\n}\n"]]],
-    ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)\n"], ["应用", 1, "f(x)\nbody\n}\n"]]],
-    ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换你这侧 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
-    ["b\na\n", "a\nb\n", [["应用", 0, "a\nb\na\n"], ["应用 (删除你这侧 1 行)", 2, "b\n"]]],
+    ["x\n\n\ny\nend", "z\nend", [["应用 (替换编辑区第 1-4 行, 共 4 行)", 0, "z\nend"]]],
+    ["x\n\n\ny\n", "z\n", [["应用 (替换编辑区第 1-4 行, 共 4 行)", 0, "z\n"]]],
+    ["x\n ", "z\n", [["应用 (替换编辑区第 1-2 行, 共 2 行)", 0, "z\n"]]],
+    ["f(x)", "f(y)\nbody\n}\n", [["应用 (替换编辑区第 1 行)", 0, "f(y)"], ["应用", 1, "f(x)\nbody\n}\n"]]],
+    ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换编辑区第 1 行)", 0, "f(y)\n"], ["应用", 1, "f(x)\nbody\n}\n"]]],
+    ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换编辑区第 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
+    ["b\na\n", "a\nb\n", [["应用", 0, "a\nb\na\n"], ["应用 (删除编辑区第 2 行)", 1, "b\n"]]],
   ];
-  for (const [from, to, buttons] of cases) {
-    for (const [i, [, , result]] of buttons.entries()) {
+  for (const [from, to, expected] of cases) {
+    for (const [i, [, , result]] of expected.entries()) {
       await start(from, to);
-      assert.deepEqual(lenses().map(({ command, range }) => [command.title, range.start.line]), buttons.map(([title, line]) => [title, line]));
-      await click(lenses()[i]!);
+      const actions = links();
+      assert.deepEqual(actions.map(({ title, line }) => [title, line]), expected.map(([title, line]) => [title, line]));
+      await click(actions[i]!);
       assert.equal(a.document.text, result);
       assert.equal(window.activeTextEditor, a);
     }
-    while (lenses().length) await click(lenses()[0]!);
+    while (links().length) await click(links()[0]!);
     assert.equal(a.document.text, to);
   }
 
   await start("base\nend\n", "base\nx\ny\nend\n");
-  await click(lenses()[0]!);
+  assert.equal(hover(0), undefined);
+  assert.equal(hover(3), undefined);
+  assert.deepEqual(hover(1), hover(2));
+  await click(links()[0]!);
   assert.deepEqual(a.selection.active, { line: 2, character: 1 });
 
   await start("base\nend\n", "base\nx\nend\n");
-  const [outdated] = lenses();
+  const [outdated] = links();
   a.document.text = "typed\nbase\nend\n";
   handlers.change({ document: a.document, contentChanges: [{}] });
+  assert.equal(hover(1), undefined);
   await click(outdated!);
   assert.equal(a.document.text, "typed\nbase\nend\n");
 
   await start("base\n", "base\nx = 2\n");
-  const [unsynced] = lenses();
+  const [unsynced] = links();
   for (const unsaved of ["base\nx = 3\n", "base\nx = 2  \n"]) {
     right.document.text = unsaved;
     await click(unsynced!);
     assert.equal(a.document.text, "base\n");
-    assert.deepEqual(lenses(), [], "no button while their pane shows something that was not compared");
+    assert.deepEqual(links(), [], "no link while their pane shows something that was not compared");
   }
   right.document.text = "base\nx = 2\n";
-  assert.equal(lenses().length, 1);
-  assert.deepEqual(handlers.lenses.provideCodeLenses(a.document), []);
+  assert.equal(links().length, 1);
+  assert.equal(hover(1, a.document), undefined);
+  await start("base\n", "base\nx = 3\n");
+  await click(unsynced!);
+  assert.equal(a.document.text, "base\n", "a stale link cannot apply a new block at the same index");
 
   await start("x\n", "z\n");
+  const [oneLine] = links();
   const { blocks } = handlers.tree.getChildren().find((f) => f.path === "file")!;
   a.document.text = "x\n ";
   handlers.change({ document: a.document, contentChanges: [{}] });
   t.mock.timers.tick(150);
-  assert.equal(lenses()[0]?.command.title, "应用 (替换你这侧 2 行)");
+  assert.equal(links()[0]?.title, "应用 (替换编辑区第 1-2 行, 共 2 行)");
+  await click(oneLine!);
+  assert.equal(a.document.text, "x\n ", "the link described a different number of lines");
   assert.equal(handlers.tree.getChildren().find((f) => f.path === "file")!.blocks, blocks, "whitespace does not change the diff");
 });
 
