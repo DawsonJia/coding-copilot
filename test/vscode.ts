@@ -39,7 +39,7 @@ export class MarkdownString {
 }
 export class Hover {
   contents: MarkdownString[];
-  constructor(link: MarkdownString) { this.contents = [link]; }
+  constructor(links: MarkdownString[]) { this.contents = links; }
 }
 export class TabInputText {
   uri: Uri;

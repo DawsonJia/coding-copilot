@@ -35,6 +35,16 @@ function showsComparison(file: FileState, mine: vscode.TextDocument | undefined,
   return mine?.getText() === file.mineText && theirs.getText().replaceAll("\r\n", "\n") === file.theirsText.replaceAll("\r\n", "\n");
 }
 
+function applyTitle(file: FileState, { mine: { start, end } }: Block, deletion: boolean): string {
+  // The empty line after a final newline does not count as a replaced line.
+  const count = end - start - Number(end === file.mine.length && file.mineText.endsWith("\n"));
+  if (deletion) {
+    const lines = count === 1 ? `第 ${start + 1} 行` : `第 ${start + 1}-${start + count} 行, 共 ${count} 行`;
+    return `应用 (删除编辑区${lines})`;
+  }
+  return file.mine.slice(start, end).some(Boolean) ? `应用 (替换你这侧 ${count} 行)` : "应用";
+}
+
 const lineDecoration = (background: string, ruler: string) =>
   vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
@@ -345,29 +355,32 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   provideHover(document: vscode.TextDocument, { line }: vscode.Position): vscode.Hover | undefined {
     const file = this.#file;
     if (!file || document !== this.#theirsEditor()?.document) return;
-    // A deletion has no line of its own. Use the following line, or the last one at EOF.
-    const index = file.blocks.findIndex(({ kind, theirs: { start, end } }) => {
-      if (kind === "same") return false;
-      return start === end ? line === Math.min(start, file.theirs.length - 1) : start <= line && line < end;
-    });
-    if (index < 0 || !showsComparison(file, this.#mineEditor()?.document, document)) return;
+    // Two deletions can share the same surviving line. Keep their original block indices.
+    const changes = [];
+    for (const [index, block] of file.blocks.entries()) {
+      const { start, end } = block.theirs;
+      if (block.kind === "same" || line < start - 1 || line > end) continue;
+      const deletion = !file.theirs.slice(start, end).some(Boolean);
+      // Gaps include the surrounding blanks. The next match is nonblank, as is the previous one at EOF.
+      const anchor = end < file.theirs.length ? end : Math.max(0, start - 1);
+      if (deletion ? line === anchor : start <= line && line < end) {
+        changes.push({ index, title: applyTitle(file, block, deletion) });
+      }
+    }
+    if (!changes.length || !showsComparison(file, this.#mineEditor()?.document, document)) return;
 
     if (!this.#matchesSnapshot(file)) {
       const { blocks, mineText, theirsText } = file;
       this.#applySnapshot = { blocks, mineText, theirsText };
       this.#applyRevision++;
     }
-    // Equivalent places can still have comments worth taking.
-    const block = file.blocks[index]!;
-    const mine = file.mine.slice(block.mine.start, block.mine.end);
-    const isDeletion = !file.theirs.slice(block.theirs.start, block.theirs.end).some(Boolean);
-    // What follows the final line break of my file is not a line, although it is shown as one.
-    const replaced = mine.length - Number(block.mine.end === file.mine.length && file.mineText.endsWith("\n"));
-    const title = mine.some(Boolean) ? `应用 (${isDeletion ? "删除" : "替换"}你这侧 ${replaced} 行)` : "应用";
-    const args = encodeURIComponent(JSON.stringify([this.#applyRevision, index]));
-    const link = new vscode.MarkdownString(`[${title}](command:${APPLY_BLOCK}?${args})`);
-    link.isTrusted = { enabledCommands: [APPLY_BLOCK] };
-    return new vscode.Hover(link);
+    const links = changes.map(({ index, title }) => {
+      const args = encodeURIComponent(JSON.stringify([this.#applyRevision, index]));
+      const link = new vscode.MarkdownString(`[${title}](command:${APPLY_BLOCK}?${args})`);
+      link.isTrusted = { enabledCommands: [APPLY_BLOCK] };
+      return link;
+    });
+    return new vscode.Hover(links);
   }
 
   async applyBlock(revision: number, index: number): Promise<void> {

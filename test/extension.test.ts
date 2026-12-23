@@ -355,16 +355,17 @@ test("applying every place makes my file identical to theirs, and hands the focu
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await handlers.commands.get("codingCopilot.pickBranch")!();
   const right = window.visibleTextEditors[1]!;
-  const hover = (line: number, doc = right.document) => handlers.hover.provideHover(doc, { line, character: 0 })?.contents[0];
+  const hover = (line: number, doc = right.document) => handlers.hover.provideHover(doc, { line, character: 0 })?.contents;
   // Walk the document as a reader would. Each line in a block offers the same link.
   const links = () => {
     const found = new Map<string, { line: number; title: string; args: number[] }>();
     for (let line = 0; line < right.document.lineCount; line++) {
-      const link = hover(line);
-      if (!link || found.has(link.value)) continue;
-      assert.deepEqual(link.isTrusted, { enabledCommands: ["codingCopilot.applyBlock"] });
-      const [, title, args] = /^\[(.+)\]\(command:codingCopilot\.applyBlock\?(.+)\)$/.exec(link.value)!;
-      found.set(link.value, { line, title: title!, args: JSON.parse(decodeURIComponent(args!)) });
+      for (const link of hover(line) ?? []) {
+        if (found.has(link.value)) continue;
+        assert.deepEqual(link.isTrusted, { enabledCommands: ["codingCopilot.applyBlock"] });
+        const [, title, args] = /^\[(.+)\]\(command:codingCopilot\.applyBlock\?(.+)\)$/.exec(link.value)!;
+        found.set(link.value, { line, title: title!, args: JSON.parse(decodeURIComponent(args!)) });
+      }
     }
     return [...found.values()];
   };
@@ -384,8 +385,13 @@ test("applying every place makes my file identical to theirs, and hands the focu
   const cases: [string, string, [string, number, string][]][] = [
     ["base\n", "// why  \nbase\nnew\n", [["应用", 0, "// why  \nbase\n"], ["应用", 2, "base\nnew\n"]]],
     ["base", "base\nnew", [["应用", 1, "base\nnew"]]],
-    ["base\nmine", "base", [["应用 (删除你这侧 1 行)", 0, "base"]]],
-    ["base\nmine\nend", "base\nend", [["应用 (删除你这侧 1 行)", 1, "base\nend"]]],
+    ["first\nold\n", "first\n", [["应用 (删除编辑区第 2 行)", 0, "first\n"]]],
+    ["first\n\nold\n\nend", "first\n\nend", [["应用 (删除编辑区第 2-4 行, 共 3 行)", 2, "first\n\nend"]]],
+    ["base\nmine", "base", [["应用 (删除编辑区第 2 行)", 0, "base"]]],
+    ["base\nmine\nend", "base\nend", [["应用 (删除编辑区第 2 行)", 1, "base\nend"]]],
+    ["old\n", "", [["应用 (删除编辑区第 1 行)", 0, ""]]],
+    ["x\nlast\ny", "last", [["应用 (删除编辑区第 1 行)", 0, "last\ny"], ["应用 (删除编辑区第 3 行)", 0, "x\nlast"]]],
+    ["x\nlast\ny\n", "last\n", [["应用 (删除编辑区第 1 行)", 0, "last\ny\n"], ["应用 (删除编辑区第 3 行)", 0, "x\nlast\n"]]],
     ["", "a\n\nb  \n", [["应用", 0, "a\n\nb  \n"]]],
     ["x\n\n\ny\nend", "z\nend", [["应用 (替换你这侧 4 行)", 0, "z\nend"]]],
     ["x\n\n\ny\n", "z\n", [["应用 (替换你这侧 4 行)", 0, "z\n"]]],
@@ -393,7 +399,7 @@ test("applying every place makes my file identical to theirs, and hands the focu
     ["f(x)", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)"], ["应用", 1, "f(x)\nbody\n}\n"]]],
     ["f(x)\n", "f(y)\nbody\n}\n", [["应用 (替换你这侧 1 行)", 0, "f(y)\n"], ["应用", 1, "f(x)\nbody\n}\n"]]],
     ["f(x)\n\n\n", "f(y)\nbody\n}", [["应用 (替换你这侧 1 行)", 0, "f(y)\n\n\n"], ["应用", 1, "f(x)\nbody\n}"]]],
-    ["b\na\n", "a\nb\n", [["应用", 0, "a\nb\na\n"], ["应用 (删除你这侧 1 行)", 2, "b\n"]]],
+    ["b\na\n", "a\nb\n", [["应用", 0, "a\nb\na\n"], ["应用 (删除编辑区第 2 行)", 1, "b\n"]]],
   ];
   for (const [from, to, expected] of cases) {
     for (const [i, [, , result]] of expected.entries()) {
@@ -411,7 +417,7 @@ test("applying every place makes my file identical to theirs, and hands the focu
   await start("base\nend\n", "base\nx\ny\nend\n");
   assert.equal(hover(0), undefined);
   assert.equal(hover(3), undefined);
-  assert.equal(hover(1)?.value, hover(2)?.value);
+  assert.deepEqual(hover(1), hover(2));
   await click(links()[0]!);
   assert.deepEqual(a.selection.active, { line: 2, character: 1 });
 
