@@ -78,7 +78,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   #watchers: vscode.Disposable[] = [];
   #worktreeWatch: { path: string; watcher: vscode.Disposable } | undefined;
 
-  #edits = new Map<string, NodeJS.Timeout>();
+  #edits = new Map<string, { timer: NodeJS.Timeout; reason: vscode.TextDocumentChangeReason | undefined }>();
   // A block array belongs to one snapshot. Session preserves it across unchanged refreshes.
   #outcomes = new WeakMap<Block[], Outcome>();
   #run: Run | undefined;
@@ -215,7 +215,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     this.#watchers = [];
     this.#worktreeWatch?.watcher.dispose();
     this.#worktreeWatch = undefined;
-    this.#edits.forEach((timer) => clearTimeout(timer));
+    this.#edits.forEach(({ timer }) => clearTimeout(timer));
     this.#edits.clear();
     clearTimeout(this.#refreshTimer);
     this.#cancelRun();
@@ -259,11 +259,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       const paneIsOpen = vscode.window.tabGroups.all.some((group) => group.viewColumn === this.#theirsColumn);
       const viewColumn =
         paneIsOpen && this.#theirsColumn !== editor.viewColumn ? this.#theirsColumn! : vscode.ViewColumn.Beside;
-      await this.#showTheirs(session, file.path, viewColumn, editor);
+      await this.#showTheirs(session, file.path, viewColumn);
     }
   }
 
-  async #showTheirs(session: Session, path: string, viewColumn: vscode.ViewColumn, alignFrom?: vscode.TextEditor): Promise<void> {
+  async #showTheirs(session: Session, path: string, viewColumn: vscode.ViewColumn): Promise<void> {
     const shown = await vscode.window.showTextDocument(this.#theirsUri(session, path), {
       viewColumn,
       preserveFocus: true,
@@ -271,18 +271,19 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     });
     if (this.#session !== session || this.#current !== path) return;
     this.#theirsColumn = shown.viewColumn;
-    this.#revealFrom = alignFrom;
+    this.#revealFrom = this.#mineEditor();
     this.editorsChanged();
   }
 
-  edited(document: vscode.TextDocument): void {
+  edited({ document, contentChanges, reason }: vscode.TextDocumentChangeEvent): void {
+    if (!contentChanges.length) return;
     // Their pane catches up with new commits only after the refresh that already decorated it.
     if (document.uri.scheme === COMMITTED_SCHEME) this.editorsChanged();
     const session = this.#session;
     const path = session?.fileAt(document.uri)?.path;
     if (!session || !path) return;
     const previous = this.#edits.get(path);
-    clearTimeout(previous);
+    clearTimeout(previous?.timer);
     const timer = setTimeout(() => {
       this.#edits.delete(path);
       const file = session.files.get(path);
@@ -290,7 +291,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
       session.updateMine(file, document.getText());
       this.#changed(path === this.#current ? JUDGE_DELAY_MS - DIFF_DELAY_MS : JUDGE_DELAY_MS);
     }, DIFF_DELAY_MS);
-    this.#edits.set(path, timer);
+    this.#edits.set(path, { timer, reason });
     // Cancel immediately, including when typing never pauses long enough for a diff.
     if (!previous) this.#changed();
   }
@@ -298,7 +299,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   closed(document: vscode.TextDocument): void {
     const path = this.#session?.fileAt(document.uri)?.path;
     if (!path) return;
-    clearTimeout(this.#edits.get(path));
+    clearTimeout(this.#edits.get(path)?.timer);
     this.#edits.delete(path);
     if (path === this.#current) {
       this.#current = undefined;
@@ -309,8 +310,13 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
 
   cursorMoved({ textEditor, kind }: vscode.TextEditorSelectionChangeEvent): void {
     if (!this.#current) return;
-    // A reload can shift the cursor without a mouse, keyboard or command action.
-    this.#revealFrom = kind === undefined ? undefined : textEditor;
+    // Paste and backspace can lack a selection kind. Undo/redo can even leave the document clean.
+    const edit = this.#isMine(textEditor) && this.#edits.get(this.#current);
+    if (kind !== undefined || (edit && (textEditor.document.isDirty || edit.reason !== undefined))) {
+      this.#revealFrom = textEditor;
+    } else if (this.#revealFrom === textEditor) {
+      this.#revealFrom = undefined;
+    }
     // The selection can arrive first. In that case, wait for the pane to become active.
     if (textEditor === vscode.window.activeTextEditor) this.#syncCursor();
   }
@@ -410,7 +416,7 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
     const lines = !atEnd ? [...theirs, ""] : start > 0 ? ["", ...theirs] : theirs;
     if (!(await editor.edit((builder) => builder.replace(document.validateRange(range), lines.join("\n"))))) return;
 
-    // The cursor moves now, and mapping it to their side cannot wait for the delayed diff.
+    // Invalidate the old hover links even if the next hover precedes the delayed diff.
     session.updateMine(file, document.getText());
     const last = Math.min(start + Math.max(theirs.length - 1, 0), document.lineCount - 1);
     const cursor = document.lineAt(last).range.end;
@@ -639,6 +645,11 @@ class Copilot implements vscode.TreeDataProvider<FileState>, vscode.TextDocument
   #syncCursor(): void {
     const file = this.#file;
     const source = vscode.window.activeTextEditor;
+    // Never map the new cursor through the old blocks. Keep only the active pane's pending move.
+    if (file && this.#edits.has(file.path)) {
+      if (this.#revealFrom !== source) this.#revealFrom = undefined;
+      return;
+    }
     const reveal = source === this.#revealFrom;
     this.#revealFrom = undefined;
     const mine = this.#mineEditor();
@@ -688,9 +699,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("codingCopilot.model")) copilot.modelChanged();
     }),
-    vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
-      if (contentChanges.length) copilot.edited(document);
-    }),
+    vscode.workspace.onDidChangeTextDocument((event) => copilot.edited(event)),
     vscode.workspace.onDidCloseTextDocument((document) => copilot.closed(document)),
   );
 }

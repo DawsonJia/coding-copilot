@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ExtensionContext } from "vscode";
 import { commit, git, repo } from "./repo.ts";
-import { changedOnDisk, editor, handlers, TextEditorSelectionChangeKind, Uri, window, workspace } from "./vscode.ts";
+import { changedOnDisk, editor, handlers, TextDocumentChangeReason, TextEditorSelectionChangeKind, Uri, window, workspace } from "./vscode.ts";
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -225,6 +225,31 @@ test("their pane follows a branch from its worktree to its commits until it is d
   assert.deepEqual(window.visibleTextEditors, [a]);
 });
 
+test("a replacement reference aligns to the active editor once in either checkout direction", async (t) => {
+  const { mine, theirs } = await repo(t);
+  await writeFile(join(theirs, "file"), "intro\nbase\nlast");
+  commit(theirs);
+  const a = editor(join(mine, "file"), "base\nlast");
+  a.selection.active.line = 1;
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  for (const ref of ["--detach", "theirs"]) {
+    const previous = window.visibleTextEditors[1];
+    git(theirs, "switch", "-q", ref);
+    await handlers.commands.get("codingCopilot.refresh")!();
+    const right = window.visibleTextEditors[1]!;
+    assert.notEqual(right, previous);
+    assert.equal(window.activeTextEditor, a);
+    assert.deepEqual(right.outlined, [2]);
+    assert.deepEqual(right.revealed, [2]);
+  }
+});
+
 test("a moved branch only replaces its own visible pane, and never takes the focus", async (t) => {
   const { mine, theirs } = await repo(t);
   await writeFile(join(theirs, "file"), "committed");
@@ -346,6 +371,71 @@ test("only the active pane guides the other pane, leaving both selections intact
   assert.deepEqual(b.selection.active, { line: 3, character: 2 });
   await handlers.commands.get("codingCopilot.stop")!();
   assert.deepEqual(b.outlined, []);
+});
+
+test("typing and pasting scroll once using the latest diff, even when selection kind is missing", async (t) => {
+  const { mine, theirs } = await repo(t);
+  const head = Array.from({ length: 10 }, (_, i) => `head ${i}`);
+  const extra = Array.from({ length: 200 }, (_, i) => `extra ${i}`);
+  const tail = Array.from({ length: 100 }, (_, i) => `tail ${i}`);
+  const text = (...middle: string[]) => [...head, ...middle, ...tail].join("\n");
+  const a = editor(join(mine, "file"), text(extra[0]!));
+  const b = editor(join(theirs, "file"), text(...extra), 2);
+  await writeFile(b.document.uri.fsPath, b.document.text);
+  workspace.workspaceFolders = [{ uri: Uri.file(mine) }];
+  workspace.textDocuments = [a.document, b.document];
+  window.activeTextEditor = a;
+  window.visibleTextEditors = [a, b];
+  activate({ subscriptions: [] } as unknown as ExtensionContext);
+  t.after(() => handlers.commands.get("codingCopilot.stop")!());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await handlers.commands.get("codingCopilot.pickBranch")!();
+  b.revealed.length = 0;
+  const edit = (value: string, line: number, kind?: number, reason?: number) => {
+    a.document.text = value;
+    handlers.change({ document: a.document, contentChanges: [{}], reason });
+    a.selection.active.line = line;
+    handlers.selection({ textEditor: a, kind });
+  };
+  const settle = (line: number) => {
+    t.mock.timers.tick(149);
+    assert.deepEqual(b.revealed, [], "no premature jump into the unchanged tail");
+    t.mock.timers.tick(1);
+    assert.deepEqual(b.revealed.splice(0), [line]);
+    assert.deepEqual(b.outlined, [line]);
+  };
+  a.document.isDirty = true;
+  edit(text(extra[0]!, ""), 11, TextEditorSelectionChangeKind.Keyboard);
+  settle(11);
+  edit(text(extra[0]!), 10); // Backspace
+  settle(10);
+  edit(text(...extra.slice(0, 50)), 59); // Multi-line paste
+  settle(59);
+  a.document.isDirty = false;
+  edit(text(extra[0]!), 10, undefined, TextDocumentChangeReason.Undo);
+  settle(10);
+  edit(text(...extra.slice(0, 50)), 59, undefined, TextDocumentChangeReason.Redo);
+  settle(59);
+  edit(text(extra[0]!), 10); // Disk reload
+  t.mock.timers.tick(150);
+  assert.deepEqual(b.revealed, []);
+  assert.deepEqual(b.outlined, [10]);
+
+  edit(text(extra[0]!, ""), 11, TextEditorSelectionChangeKind.Keyboard);
+  t.mock.timers.tick(100);
+  edit(text(...extra.slice(0, 3)), 12, TextEditorSelectionChangeKind.Keyboard);
+  handlers.selection({ textEditor: b, kind: undefined });
+  settle(12);
+
+  edit(text(...extra.slice(0, 4)), 13, TextEditorSelectionChangeKind.Keyboard);
+  window.activeTextEditor = b;
+  await handlers.activate(b);
+  window.activeTextEditor = a;
+  await handlers.activate(a);
+  t.mock.timers.tick(150);
+  assert.deepEqual(b.outlined, [13]);
+  assert.deepEqual(b.revealed, [], "changing focus cancels the pending reveal");
+  assert.deepEqual(a.revealed, []);
 });
 
 test("a new preview aligns once, and a selection that precedes focus acts only on activation", async (t) => {
